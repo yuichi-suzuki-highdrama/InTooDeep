@@ -12,7 +12,7 @@ The reference pair is **DeepSeek V4.1 Flash** as donor (about 196.6 billion froz
 
 The default **v2.1** adapter reads one layer input (L13). **v3.1** reads three (L11/21/31 on Hy4.1 Flash). Each tap is normalized to unit RMS per token and projected separately. Only the bank keys use those projections. The prompt query and head gates use just the final normalized state, `final_h`, in one hop. This keeps changes in intermediate activations during free `<think>` generation out of the query.
 
-For prompt bank `B_P`, the key is the head-wise RMS normalization of the three projected taps plus both donor key projections and `b_K`, scaled by `gamma_K`. Each head learns a bias for the distance from the **prompt end**, `max(0, prompt_len - 1 - q)`. The eight buckets start at 0, 1, 2, 4, 8, 16, 32 and 64. Causality still depends on `t - q`. Four heads require a gap of two tokens and four allow the current token. All have a learned zero-value sink.
+For prompt bank `B_P`, the key is the head-wise RMS normalization of the three projected taps plus both donor key projections and `b_K`, scaled by `gamma_K`. Each head learns a bias for the distance from the **prompt end**, `max(0, prompt_len - 1 - q)`. When `prompt_len` is zero or omitted, the bias uses the distance from the current query, `t - q`. The eight buckets start at 0, 1, 2, 4, 8, 16, 32 and 64. Causality still depends on `t - q`. Four heads require a gap of two tokens and four allow the current token. All have a learned zero-value sink.
 
 At attachment, v3.1 folds the frozen output head into `W_corr = W_LM × W_out` of shape `[vocab, 512]`. The correction is `g_t × W_corr × mix_t`. A CUDA 12.4+ conditional graph skips this projection on closed single-token steps. The base model still computes its own logits.
 
@@ -230,7 +230,7 @@ Keep the matching donor table, LUT and adapter together. The tags cover the LUT 
 
 ## Attach the adapter
 
-Both Python entry points detect the version. For custom v3.1 layouts pass three modules in `tap_module`. In CUDA call `session.prepare(lm_head)` at startup or let the first `apply` fold it. Pass three consecutive `[n,H]` tap planes as one `M(n,3*H)` buffer in layer order. Check `session.needs_tap(tokens)` before decode chunks that may open a reasoning block. For logits on early prefill chunks supply the full prompt length with `session.set_prompt_length(n)` or `adapter.reset(prompt_len=n)`.
+Both Python entry points detect the version. For custom v3.1 layouts pass three modules in `tap_module`. In CUDA call `session.prepare(lm_head)` at startup or let the first `apply` fold it. Pass three consecutive `[n,H]` tap planes as one `M(n,3*H)` buffer in layer order. Check `session.needs_tap(tokens)` before decode chunks that may open a reasoning block. For a fixed prompt boundary, call `session.set_prompt_length(n)` or `adapter.reset(prompt_len=n)` before prefill. `adapter.generate` uses the supplied prompt length automatically.
 
 ### CUDA
 

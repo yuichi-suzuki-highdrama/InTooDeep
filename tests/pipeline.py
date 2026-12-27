@@ -28,6 +28,7 @@ import vllm_epca_hook as hook  # noqa: E402
 EXT = ".exe" if os.name == "nt" else ""
 CLI = ROOT / "target" / "release" / ("engram-graft" + EXT)
 TRAINER = ROOT / "cuda" / ("epca_train" + EXT)
+CUDA_TEST = ROOT / "cuda" / ("test_epca" + EXT)
 H, D, E = 48, 32, 24 * 32
 SPECIAL = 28
 RNG = np.random.default_rng(42)
@@ -205,9 +206,25 @@ def corpus(root, model):
     return val
 
 
+def check_cuda_regressions():
+    output = subprocess.check_output([CUDA_TEST, "--regressions"], cwd=ROOT, text=True)
+    assert "PASS invalid set_plan rejection" in output and "PASS 64-bit prefill" in output
+    line = next(line for line in output.splitlines() if line.startswith("EVICTION "))
+    retained = tuple(map(int, line.split()[1:]))
+    selector = hook.ThinkSelector(2, 64, 128)
+    meta = dict(think_open=80, think_close=81)
+    selector.advance(80, (), False, 0, meta, False)
+    for i in range(1, 97):
+        gram = (i + 2, 201 if i == 1 else 200, 2, 2)
+        selector.advance(7, gram, True, i, meta, False)
+    selector.advance(81, (), False, 97, meta, False)
+    assert retained == selector.published == (*range(96, 33, -1), 1)
+    print("PASS 64-bit stride, invalid set_plan rejection and CUDA/Python 96-entry eviction parity")
+
+
 def check_report(paths, model, doc, report):
     ids = doc["input_ids"][:-1]
-    cutoff = doc["prompt_len"]
+    cutoff = doc["prompt_len"] or len(ids)
     x = torch.tensor(doc["final_h"])
     y = torch.tensor(doc["input_ids"][1:])
     head = model.lm_head.weight.detach()
@@ -216,12 +233,13 @@ def check_report(paths, model, doc, report):
     worst = 0.0
     changes = []
     for shuffle, key in [(False, "nll"), (True, "shuffled_nll")]:
-        reader.reset(alpha=1, shuffle=shuffle)
+        reader.reset(alpha=1, shuffle=shuffle, prompt_len=doc["prompt_len"])
         def taps(part):
             return [torch.tensor(plane)[part] for plane in doc["taps"]] if reader.multi else x[part]
         reader.append(ids[:cutoff], taps(slice(None, cutoff)))
-        reader.append(ids[cutoff:], taps(slice(cutoff, None)) if reader.cap else None, decode=True)
-        if reader.cap:
+        if cutoff < len(ids):
+            reader.append(ids[cutoff:], taps(slice(cutoff, None)) if reader.cap else None, decode=True)
+        if reader.cap and cutoff < len(ids):
             assert reader.selector.published and not reader.selector.thinking
         assert len(reader.ids) == cutoff and reader.length == len(ids)
         for row in report["grid"]:
@@ -271,10 +289,10 @@ def check_hooks(paths, model, doc, device):
                 raise AssertionError("control shared the real bank")
         adapter.reset(alpha=1, shuffle=True)
         assert not torch.equal(adapter(ids), daily)
-        assert len(model.layers[0]._forward_hooks) == 1
+        assert len(model.layers[0]._forward_pre_hooks) == 1
         assert len(model.lm_head._forward_pre_hooks) == 1
     assert torch.equal(model(ids), base)
-    assert not model.layers[0]._forward_hooks and not model.lm_head._forward_pre_hooks
+    assert not model.layers[0]._forward_pre_hooks and not model.lm_head._forward_pre_hooks
     with hook.attach_vllm(model, *paths, alpha=1, shards=4) as worker:
         worker.feed(ids)
         hidden = model.layers[0](model.embedding(ids))
@@ -294,11 +312,51 @@ def check_hooks(paths, model, doc, device):
         selected = model.compute_logits(hidden, SimpleNamespace(selected_token_indices=selection))
         torch.testing.assert_close(selected, daily[0, selection + 8], rtol=3e-5, atol=1e-5)
         assert worker.snapshot().ids == tuple(ids[0].tolist())
-    assert not layer._forward_hooks
+    assert not layer._forward_pre_hooks
     for name, p in model.named_parameters():
         assert torch.equal(p, before[name]), name
     assert torch.equal(model.compute_logits(model.embedding(ids)), base)
     print(f"PASS {device} forward hooks, control isolation, prefix reuse, worker projection, removal")
+
+
+@torch.no_grad()
+def check_inplace(paths, model, doc):
+    ids = torch.tensor([doc["input_ids"][:-1]])
+    raw = model.embedding(ids)
+    assert (raw < 0).any()
+    layer = nn.ReLU(inplace=True)
+    original = model.layers[0]
+    model.layers[0] = layer
+    try:
+        frame = io.BytesIO()
+        hook._frame(model, None, layer, doc, H, frame)
+        n = ids.numel()
+        states = np.frombuffer(frame.getvalue(), "<f4", offset=12 + 4 * (2 * n + 1)).reshape(2, n, H)
+        np.testing.assert_array_equal(states[0], raw[0].numpy())
+        np.testing.assert_array_equal(states[1], raw[0].relu().numpy())
+        reader = hook.EPCA(*paths, alpha=1)
+        reader.append(ids, raw)
+        with hook.attach(model, *paths, alpha=1) as adapter:
+            adapter(ids)
+            torch.testing.assert_close(adapter.memory.keys, reader.keys)
+        assert not layer._forward_pre_hooks
+    finally:
+        model.layers[0] = original
+    print("PASS in-place ReLU preserves original input in sequence capture and inference")
+
+
+@torch.no_grad()
+def check_causal_prefix(paths, net, ids):
+    with hook.attach(net, *paths, alpha=1) as adapter:
+        def forward(n, boundary):
+            adapter.reset(prompt_len=boundary)
+            return adapter(torch.tensor([ids[:n]]))[:, :6]
+
+        short = forward(6, 0)
+        long = forward(len(ids) - 1, 0)
+        torch.testing.assert_close(short, long, atol=1e-6, rtol=1e-5)
+        assert not torch.allclose(short, forward(6, 6), atol=1e-6, rtol=1e-5)
+    print("PASS prompt_len=0 prefix invariance and explicit prompt-end bias")
 
 
 def pipeline_v31(root, model, target, tables, bridge):
@@ -331,8 +389,8 @@ def pipeline_v31(root, model, target, tables, bridge):
     for plane in planes:
         np.testing.assert_array_equal(plane, doc["final_h"])
     dump = ("dump", "--states", "--arch", "v31", "--tap-layers", "0,1,2", "--target-model", target,
-            "--bridge", bridge, "--donor-engram", tables, "--out-dir", cache, "--special-base", SPECIAL)
-    assert run(*dump, "--corpus", source)["format"] == "EPCASEQ3"
+            "--bridge", bridge, "--donor-engram", tables, "--special-base", SPECIAL)
+    assert run(*dump, "--corpus", source, "--out-dir", cache)["format"] == "EPCASEQ3"
     raw = (cache / "val" / "sequences.bin").read_bytes()
     assert raw[:8] == b"EPCASEQ3" and struct.unpack_from("<II", raw, 32) == (0, 1 | (2 << 16))
     np.testing.assert_array_equal(np.frombuffer(raw, "<f4", offset=64+4*(2*n+1)).reshape(4,n,H),
@@ -343,7 +401,7 @@ def pipeline_v31(root, model, target, tables, bridge):
     assert "tap layers" in run(*fit, "--tap-layers", "0,1,3", reject=True)
     report_file = root / "v31.json"
     paths = out, tables / "donor.egm", bridge / "target_to_donor_lut.bin"
-    for cap in (0, .25):
+    for cap in (0, .7):
         result = run(*fit, "--arch", "v31", "--rho-cap", cap, "--think-open", 28, "--think-close", 29,
                      "--margin-weight", .4, "--margin-target", .75)
         assert result["format"] == "EPCAW031" and result["tensors"] == (28 if cap else 19)
@@ -353,8 +411,15 @@ def pipeline_v31(root, model, target, tables, bridge):
         prompt, generated = torch.tensor([ids[:6]]), torch.tensor([ids[6:-1]])
         base = net(prompt)
         cfg = dict(first_refresh=3, refresh_every=4, think_scale=.6, answer_scale=1.1)
-        with hook.attach(net, *paths, **cfg) as adapter:
+        with torch.amp.autocast(device_type="cpu", dtype=torch.bfloat16):
+            adapter = hook.attach(net, *paths, rho_cap=cap, **cfg)
+        with adapter:
+            assert adapter.memory.cap == adapter.memory.meta["rho_cap"]
+            corr = adapter.memory.w["W_corr"]
+            assert corr.dtype == torch.float32 and not corr.requires_grad
+            torch.testing.assert_close(corr, net.lm_head.weight @ adapter.memory.w["W_out"], rtol=0, atol=0)
             daily = adapter(prompt)
+            assert daily.dtype == torch.float32
             assert not torch.equal(daily, base)
             snap = adapter.snapshot()
             chunk = adapter(generated, decode=True)
@@ -368,12 +433,44 @@ def pipeline_v31(root, model, target, tables, bridge):
             worker.feed(prompt)
             actual = net.compute_logits(net.layers(net.embedding(prompt)))
             torch.testing.assert_close(actual, daily)
-        assert all(not layer._forward_hooks for layer in net.layers)
+        assert all(not layer._forward_pre_hooks for layer in net.layers)
         if cap:
+            # Check other decimal caps that round down in a serialized manifest.
+            payload = bytearray(out.read_bytes())
+            for value in (.9, .01):
+                struct.pack_into("<f", payload, 116, value)
+                variant = root / "cap.epca"
+                variant.write_bytes(payload)
+                reader = hook.EPCA(variant, *paths[1:], rho_cap=value)
+                assert reader.cap == reader.meta["rho_cap"]
+            try:
+                hook.EPCA(*paths, rho_cap=cap + .001)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("above-manifest cap accepted")
+            print("PASS rho_cap overrides 0.7, 0.9, 0.01 and BF16 attachment followed by FP32 inference")
             with hook.attach(net, *paths, rho_cap=0) as muted:
                 muted(prompt)
                 muted(generated, decode=True)
                 assert muted.memory.selector is None and len(muted.memory.keys) == 6
+        else:
+            # Amplify the positional signal for both Python and CUDA calibration
+            # even if one epoch of training barely changed the learned bias.
+            payload = bytearray(out.read_bytes())
+            name, rows, cols, offset, _ = struct.unpack_from("<24sIIQQ", payload, 128 + 9 * 48)
+            assert (name.rstrip(b"\0"), rows, cols) == (b"pos_bias_P", 8, 8)
+            struct.pack_into("<64f", payload, offset, *(list(range(8)) * 8))
+            biased = root / "biased.epca"
+            biased.write_bytes(payload)
+            biased_paths = biased, *paths[1:]
+            check_causal_prefix(biased_paths, net, ids)
+            causal = dict(doc, prompt_len=0)
+            source.write_text("".join(json.dumps(d) + "\n" for d in [*docs[:-1], causal]))
+            run(*dump, "--corpus", source, "--out-dir", root / "causal")
+            run("calibrate", "--cache", root / "causal", "--weights", biased, "--exe", TRAINER,
+                "--report", report_file, "--out", root / "causal.epca")
+            check_report(biased_paths, net, causal, json.loads(report_file.read_text()))
     print("PASS v3.1 three-plane capture, training, both banks, phase refresh, hooks and cache validation")
 
 
@@ -424,6 +521,7 @@ def pipeline(root, *, single=False):
     # The quick start uses the default executable path and a report-only sweep.
     default = run("calibrate", "--cache", cache / "val", "--weights", out, "--max-loss-rate", .002)
     assert Path(default["calibration"]["report"]).read_bytes() == report_file.read_bytes()
+    check_inplace(paths, model, doc)
     check_hooks(paths, model, doc, "cpu")
     if torch.cuda.is_available():
         check_hooks(paths, model, doc, "cuda")
@@ -459,6 +557,7 @@ def pipeline(root, *, single=False):
 if __name__ == "__main__":
     torch.manual_seed(10)
     torch.set_num_threads(1)
+    check_cuda_regressions()
     with scratch() as temp:
         pipeline(temp)
     with scratch() as temp:

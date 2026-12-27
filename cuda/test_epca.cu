@@ -80,6 +80,76 @@ void test_suffix() {
     cout << "PASS UTF-8 barrier, subword truncation, linear and speculative suffixes\n";
 }
 
+// Exercise the production grid-stride loop without allocating billions of floats.
+__global__ void stride_probe(size_t n, size_t *last) {
+    EACH(i, n) {
+        static_assert(sizeof(i) == 8);
+        if (i == n - 1)
+            *last = i;
+    }
+}
+void test_stride() {
+    M shape;
+    shape.r = 18000;
+    shape.c = 120832;
+    size_t n = shape.size();
+    require(n == 18000ull * 120832 && n > INT_MAX, "prefill size overflow");
+    Device<size_t> last(1);
+    CU(cudaMemsetAsync(last.p, 0, sizeof(size_t)));
+    stride_probe<<<blocks(n), 256>>>(n, last.p);
+    require(last.cpu()[0] == n - 1, "grid stride truncated");
+    cout << "PASS 64-bit prefill stride and element count\n";
+}
+
+void test_plan() {
+    rt::Weights w;
+    w.reasoning = true;
+    rt::Runtime bank(w, 8, Special);
+    bank.begin({0.f}); // Stage without model projections.
+    auto reject = [&](vector<rt::Recall> plan) {
+        try {
+            bank.set_plan(plan);
+        } catch (const runtime_error &) {
+            return;
+        }
+        throw runtime_error("invalid plan accepted");
+    };
+    rt::Recall r;
+    r.count = 1;
+    r.cap = .25f;
+    reject({r});
+    bank.stage(2, {}, {}, nullptr);
+    reject({r});
+    reject({r, r, r});
+    for (int count : {-1, 65}) {
+        auto bad = r;
+        bad.count = count;
+        reject({r, bad});
+    }
+    for (int row : {-1, 1, 2, 8}) {
+        auto bad = r;
+        bad.count = 2;
+        bad.rows[1] = row;
+        reject({bad, r});
+    }
+    r.count = 64;
+    bank.set_plan({r, r});
+    require(bank.has_recall && bank.plan.count == 2, "valid plan rejected");
+    bank.commit(1);
+    require(!bank.has_recall && !bank.plan.p, "commit retained plan");
+    bank.stage(4, {}, {}, nullptr);
+    require(!bank.plan.p, "larger batch inherited plan");
+    r.rows[0] = 1;
+    bank.set_plan(vector<rt::Recall>(4, r));
+    bank.commit(0);
+    require(!bank.has_recall && !bank.plan.p, "rollback retained plan");
+    bank.stage(1, {}, {}, nullptr);
+    bank.set_plan({r});
+    bank.begin();
+    require(!bank.has_recall && !bank.plan.p && !bank.pending, "reset retained plan");
+    cout << "PASS invalid set_plan rejection, commit, rollback and reset\n";
+}
+
 void test_gate() {
     constexpr int n = 9;
     vector<float> base(n * V, -9), margins{0, 1, 1.4f, 1.9f, 2.4f, 3, 5, 0, 0};
@@ -512,6 +582,29 @@ void parity(const Fixture &fixture, const Tables &t) {
          << '\n';
 }
 
+void test_eviction(bool dump) {
+    rt::ThinkSelector state;
+    EpcaManifest m{};
+    m.think_open = 80;
+    m.think_close = 81;
+    state.advance(80, {}, 0, 2, m, {});
+    // Row 1 outranks the rest. All other entries tie on order and peak,
+    // so starting the victim search at the oldest row alone is insufficient.
+    for (int i = 1; i <= 96; ++i)
+        state.advance(7, {{unsigned(i + 2), i == 1 ? 201u : 200u, 2, 2}, true}, i, 2, m, {});
+    auto r = state.advance(81, {}, 97, 2, m, {});
+    require(r.count == 64, "eviction capacity");
+    for (int i = 0; i < r.count; ++i)
+        require(r.rows[i] == (i == 63 ? 1 : 96 - i), "eviction age tie-break");
+    if (dump) {
+        cout << "EVICTION";
+        for (int row : r.rows)
+            cout << ' ' << row;
+        cout << '\n';
+    }
+    cout << "PASS 96-entry eviction tie-break\n";
+}
+
 void test_selector() {
     rt::ThinkSelector state;
     EpcaManifest m{};
@@ -574,7 +667,11 @@ void test_v31(const Fixture &fixture, const Tables &t) {
     save(file, m, w);
     M head = normal(V, H, .04f), mix = normal(n, J, .8f);
     auto folded = mm(mix, mm(head, w.out), false, true).cpu();
-    close_enough(folded, mm(mm(mix, w.out, false, true), head, false, true).cpu(), "W_corr");
+    auto unfolded = mm(mm(mix, w.out, false, true), head, false, true).cpu();
+    close_enough(folded, unfolded, "W_corr");
+    rt::Runtime bank(w, n, Special);
+    require(folded != unfolded && bank.project_logits(mix, head, 0, n).cpu() == folded,
+            "calibration must use FP32 folded projection");
     cout << "PASS v3.1 W_corr max_abs=" << worst << endl;
 
     vector<int> ids(n);
@@ -597,6 +694,7 @@ void test_v31(const Fixture &fixture, const Tables &t) {
     z[(prompt + 10) * V] = 5;
     auto run = [&](bool serial, bool reasoning) {
         Session session(file, fixture.dir / "donor.egm", fixture.dir / "lut.bin", n);
+        session.set_prompt_length(prompt);
         session.prepare(head);
         vector<float> result;
         auto step = [&](int start, int len, bool tree, bool rollback = false) {
@@ -679,6 +777,27 @@ void test_v31(const Fixture &fixture, const Tables &t) {
             for (int j = 0; j < Special; ++j)
                 expected[i * V + j] += pred[i * V + j] * features.plan[i].scale;
     close_enough(serial, expected, "v31 training parity");
+    // With no prompt boundary a longer document cannot change the prefix.
+    auto causal = [&](int len) {
+        auto planes = taps(0, len).cpu();
+        Doc d{len, 0, ids.data(), ce.data(), planes.data(), x.data(), H};
+        Features f;
+        Projector projector(basis.F, basis.G, 1);
+        f.init(d, basis, t, projector, head, Special, m);
+        auto batch = f.batch(d, Special);
+        require(!batch.prompt, "training substituted document length");
+        auto train = model.forward(batch, batch.real).mix;
+        auto rows = t.select(ids.data(), 0, len);
+        Device<Byte> live(rows.live);
+        bank.begin();
+        bank.stage(len, taps(0, len), Projector(w.f, w.wk, 1).apply(t, rows, false), live.p);
+        auto input = bank.projection_input(batch.x, constant(len, 1, 1));
+        close_enough(input.cpu(), train.cpu(), "causal training/runtime parity");
+        bank.commit(len);
+        return input.view(prompt, J).cpu();
+    };
+    close_enough(causal(prompt), causal(n), "unsegmented prefix invariance");
+    cout << "PASS causal v3.1 training and runtime prefix invariance\n";
     require(raw.cpu() == original, "tap mutated");
     m.rho_cap = 0;
     save(file, m, w);
@@ -733,10 +852,16 @@ void test_factorization() {
 }
 } // namespace epca::tests
 
-int main() try {
+int main(int argc, char **argv) try {
     using namespace epca;
     using namespace epca::tests;
     Context device;
+    test_stride();
+    test_plan();
+    bool regressions = argc == 2 && std::string(argv[1]) == "--regressions";
+    test_eviction(regressions);
+    if (regressions)
+        return 0;
     BL(cusolverDnCreate(&fit::solver));
     tap_test<float>();
     tap_test<__nv_bfloat16>();

@@ -278,9 +278,10 @@ class ThinkSelector:
             order = gram.index(self.pad) if self.pad in gram else 4
             if live and order >= 2 and gram not in self.seen:
                 self.seen.add(gram)
+                # Same eviction key as CUDA. The oldest row loses an exact tie.
                 self.pending.insert(0, (order, max(gram[:order]), pos))
                 if len(self.pending) > 64:
-                    victim = min(range(24, 65), key=self.pending.__getitem__)
+                    victim = min(range(24, len(self.pending)), key=self.pending.__getitem__)
                     self.pending.pop(victim)
             self.committed += 1
             elapsed = self.committed - self.first
@@ -310,7 +311,11 @@ class EPCA:
                "invalid margin profile")
         _check(shards in (1, 2, 4, 8), "expected 1, 2, 4 or 8 shards")
         self.multi = self.meta["multi"]
-        self.cap = self.meta["rho_cap"] if rho_cap is None else float(rho_cap)
+        self.cap = self.meta["rho_cap"]
+        if rho_cap is not None:
+            override = float(rho_cap)
+            _check(0 <= override <= 1, "invalid rho_cap")
+            self.cap = struct.unpack("<f", struct.pack("<f", override))[0]
         self.think_cap = self.cap / 2 if think_rho_cap is None else min(float(think_rho_cap), self.cap)
         self.first, self.every = first_refresh, refresh_every
         self.think_scale, self.answer_scale, self.think_tau = think_scale, answer_scale, think_tau
@@ -336,7 +341,9 @@ class EPCA:
             self.alpha = float(alpha)
         if shuffle is not None:
             self.shuffle = bool(shuffle)
-        self.prompt_len = prompt_len
+        _check(prompt_len is None or (isinstance(prompt_len, int) and prompt_len >= 0),
+               "invalid prompt length")
+        self.prompt_len = prompt_len or 0
         self.selector = ThinkSelector(self.tables.pad, self.first, self.every) if self.cap else None
         self.history = []
         self.ids = []
@@ -460,21 +467,24 @@ class EPCA:
     def _mix(self, x: Tensor, positions: Tensor) -> Tensor:
         w = self.w
         q = _rms(F.linear(x, w["W_Q"]), w["gamma_Q"])
-        scores = torch.einsum("nhd,mhd->nhm", q, self.keys[:len(self.ids)]) * 0.125
-        cols = torch.arange(len(self.ids), device=self.device)
+        limit = len(self.ids)
+        if self.multi and self.prompt_len:
+            limit = min(limit, self.prompt_len)
+        scores = torch.einsum("nhd,mhd->nhm", q, self.keys[:limit]) * 0.125
+        cols = torch.arange(limit, device=self.device)
         dist = positions[:, None] - cols[None, :]
         boundaries = torch.tensor([1, 2, 4, 8, 16, 32, 64], device=self.device)
         rel = dist
-        if self.multi:
-            rel = ((self.prompt_len or len(self.ids)) - 1 - cols).clamp_min(0)[None, :]
+        if self.multi and self.prompt_len:
+            rel = (self.prompt_len - 1 - cols).clamp_min(0)[None, :]
         buckets = torch.bucketize(rel, boundaries, right=True)
         scores = scores + w["dist_bias"][:, buckets].permute(1, 0, 2)
         minimum = (torch.arange(HEADS, device=self.device) < 4).long() * 2
-        allowed = (dist[:, None, :] >= minimum[None, :, None]) & self.live[None, None, :len(self.ids)]
+        allowed = (dist[:, None, :] >= minimum[None, :, None]) & self.live[None, None, :limit]
         scores.masked_fill_(~allowed, -torch.inf)
         sink = (q * w["sink_key"]).sum(-1) * 0.125 + w["sink_bias"]
         prob = torch.softmax(torch.cat((sink.unsqueeze(-1), scores), dim=-1), dim=-1)
-        attended = torch.einsum("nhm,mhd->nhd", prob[:, :, 1:], self.values[:len(self.ids)])
+        attended = torch.einsum("nhm,mhd->nhd", prob[:, :, 1:], self.values[:limit])
         gate = torch.sigmoid(F.linear(x, w["W_g"]) + w["b_g"])
         mix = attended * gate[..., None]
         if self.cap:
@@ -490,7 +500,9 @@ class EPCA:
     @torch.no_grad()
     def prepare(self, weight):
         if self.multi and weight is not self._head:
-            self.w["W_corr"] = weight[:self.meta["vocab"]].to(self.device, torch.float32) @ self.w["W_out"]
+            with torch.amp.autocast(device_type=self.device.type, enabled=False):
+                head = weight[:self.meta["vocab"]].to(self.device, torch.float32)
+                self.w["W_corr"] = head @ self.w["W_out"]
             self._head = weight
 
     @torch.no_grad()
@@ -605,12 +617,12 @@ class Adapter:
         if vllm:
             self._receiver.forward = project
         memory.prepare(weight)
-        self._tap_hooks = [tap.register_forward_hook(self._capture, with_kwargs=True) for tap in self.taps]
+        self._tap_hooks = [tap.register_forward_pre_hook(self._capture, with_kwargs=True) for tap in self.taps]
         self._pre_hook = self._receiver.register_forward_pre_hook(self._before, with_kwargs=True)
         setattr(self._owner, self._name, self._receiver.__call__ if vllm else project)
         self._owner._epca_attached = True
 
-    def _capture(self, module, args, kwargs, output):
+    def _capture(self, module, args, kwargs):
         if self.memory.alpha == 0:
             return
         _check(self._pending is not None, "call adapter.feed(input_ids) before the backbone")
@@ -623,7 +635,6 @@ class Adapter:
                 self._entry[self.taps.index(module)] = entry
             else:
                 self._entry = entry
-        # A forward hook returning None cannot replace the backbone output.
 
     def _before(self, module, args, kwargs):
         if self.memory.alpha == 0:
@@ -660,7 +671,7 @@ class Adapter:
         _check(input_ids.ndim == 2 and input_ids.shape[0] == 1 and kwargs.get("use_cache", True)
                and kwargs.get("num_beams", 1) == 1 and kwargs.get("num_return_sequences", 1) == 1
                and kwargs.get("past_key_values") is None, "expected one fresh, cached sequence")
-        self.reset()
+        self.reset(prompt_len=input_ids.shape[1])
         kwargs["use_cache"] = True
         prepare = self.model.prepare_inputs_for_generation
         overridden = "prepare_inputs_for_generation" in vars(self.model)
@@ -747,7 +758,7 @@ def _frame(model, tokenizer, layer, case, hidden, stream):
 
     layers = list(layer) if isinstance(layer, (tuple, list)) else [layer]
 
-    def capture(module, args, kwargs, output):
+    def capture(module, args, kwargs):
         states[module] = _tap(_hidden(args, kwargs), n, hidden).cpu()
 
     def final(module, args, kwargs):
@@ -755,7 +766,7 @@ def _frame(model, tokenizer, layer, case, hidden, stream):
         _check(x.numel() == n * hidden, "expected final state at each predictor")
         states["final"] = x.detach().reshape(n, hidden).float().cpu().clone()
 
-    handles = [m.register_forward_hook(capture, with_kwargs=True) for m in layers]
+    handles = [m.register_forward_pre_hook(capture, with_kwargs=True) for m in layers]
     head_handle = model.lm_head.register_forward_pre_hook(final, with_kwargs=True)
     try:
         device = model.get_input_embeddings().weight.device

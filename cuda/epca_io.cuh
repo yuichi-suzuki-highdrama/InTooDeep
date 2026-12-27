@@ -211,7 +211,7 @@ struct Tables {
     }
 };
 
-static __global__ void unpack(const Byte *data, const Byte *scales, float *out, int count) {
+static __global__ void unpack(const Byte *data, const Byte *scales, float *out, size_t count) {
     EACH(i, count) out[i] = dequant(data[i], scales[i / 32]);
 }
 
@@ -226,7 +226,7 @@ inline M gather_table(const Tables &t, const Rows &rows, int site, bool shuffle,
         if (rows.live[i]) {
             for (int j = 0; j < heads; ++j) {
                 uint64_t r = t.hash[site].row(rows.suffixes[i], first + j, shuffle);
-                size_t dst = size_t(i * heads + j) * width;
+                size_t dst = (size_t(i) * heads + j) * width;
                 std::memcpy(data.data() + dst, t.file.p + t.h.data_offset[site] + r * width, width);
                 std::memcpy(scale.data() + dst / 32, t.file.p + t.h.scale_offset[site] + r * (width / 32),
                             width / 32);
@@ -312,8 +312,8 @@ struct Projector {
                 continue;
             }
             float one = 1;
-            BL(cublasSaxpy(blas, p.keys.size(), &one, p.keys.p, 1, total.keys.p, 1));
-            BL(cublasSaxpy(blas, p.values.size(), &one, p.values.p, 1, total.values.p, 1));
+            BL(cublasSaxpy_64(blas, p.keys.size(), &one, p.keys.p, 1, total.keys.p, 1));
+            BL(cublasSaxpy_64(blas, p.values.size(), &one, p.values.p, 1, total.values.p, 1));
         }
         return total;
     }
@@ -515,9 +515,9 @@ class Session {
         tree = {};
     }
     void enter_decode() { bank.enter_decode(); }
-    // Set before chunked prefill when logits are needed on earlier chunks.
+    // Set before prefill for a known prompt boundary. Zero uses query distance.
     void set_prompt_length(int n) {
-        require(!bank.decoding && n > 0 && n <= bank.capacity, "prompt length");
+        require(!bank.decoding && n >= 0 && n <= bank.capacity, "prompt length");
         bank.prompt_end = n;
     }
     bool needs_tap(const vector<int> &tokens) const {
@@ -558,9 +558,10 @@ class Session {
         Rows rows;
         if (enabled() || bank.capture)
             rows = tables.select(ids.data(), start, n, 0, parents.empty() ? nullptr : parents.data());
+        vector<rt::Recall> plan;
         if (enabled()) {
             suffixes = rows.suffixes;
-            vector<rt::Recall> plan(n);
+            plan.resize(n);
             if (parents.empty()) {
                 auto state = selector.branch();
                 for (int i = 0; i < n; ++i)
@@ -573,15 +574,15 @@ class Session {
                     plan[i] = advance(states.back(), i, start + i);
                 }
             }
-            bank.set_plan(plan);
         }
         if (!bank.capture) {
             // Avoid even faulting in a donor page during prompt-only decode.
             bank.stage(n, {}, {}, nullptr);
-            return;
+        } else {
+            Device<Byte> live(rows.live);
+            bank.stage(n, tap, projector.apply(tables, rows, bank.profile.shuffle), live.p);
         }
-        Device<Byte> live(rows.live);
-        bank.stage(n, tap, projector.apply(tables, rows, bank.profile.shuffle), live.p);
+        bank.set_plan(plan);
     }
 
     int apply(M base_logits, const M &hidden, const M &lm_head) const {

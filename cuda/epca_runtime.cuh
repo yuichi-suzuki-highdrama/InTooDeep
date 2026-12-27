@@ -15,6 +15,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -33,9 +34,12 @@ inline void cuda_check(cudaError_t e, const char *what) {
 }
 #define CU(x) ::epca::cuda_check((x), #x)
 #define BL(x) ::epca::require((x) == 0, #x)
-#define EACH(i, n) for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < (n); i += blockDim.x * gridDim.x)
-inline int blocks(int n) {
-    return 1 + (n - 1) / 256;
+#define EACH(i, n)                                                                                       \
+    for (size_t i = size_t(blockIdx.x) * blockDim.x + threadIdx.x; i < size_t(n);                         \
+         i += size_t(blockDim.x) * gridDim.x)
+inline int blocks(size_t n) {
+    // Bound the launch and let EACH cover subsequent tiles.
+    return int(std::min<size_t>(65535, n / 256 + (n % 256 != 0)));
 }
 inline bool valid_shards(int shards) {
     return shards == 1 || shards == 2 || shards == 4 || shards == 8;
@@ -102,17 +106,17 @@ template <class T> struct Device {
 struct M : Device<float> {
     int r = 0, c = 0;
     M() = default;
-    int size() const { return r * c; }
+    size_t size() const { return size_t(r) * c; }
     M(int rows, int cols) : r(rows), c(cols) {
-        require(r > 0 && c > 0 && int64_t(r) * c <= INT_MAX, "matrix shape");
+        require(r > 0 && c > 0, "matrix shape");
         static_cast<Device<float> &>(*this) = Device<float>(size());
     }
     M(int rows, int cols, const std::vector<float> &v) : M(rows, cols) {
         require(v.size() == count, "matrix payload");
         CU(cudaMemcpy(p, v.data(), count * sizeof(float), cudaMemcpyHostToDevice));
     }
-    M view(int rows, int cols, int off = 0) const {
-        require(rows > 0 && cols > 0 && off >= 0 && int64_t(rows) * cols + off <= size(), "matrix slice");
+    M view(int rows, int cols, size_t off = 0) const {
+        require(rows > 0 && cols > 0 && off <= size() && size_t(rows) * cols <= size() - off, "matrix slice");
         M v = *this;
         v.r = rows;
         v.c = cols;
@@ -188,9 +192,10 @@ namespace rt {
 template <class T> static __global__ void mean4(const T *src, float *out, int hidden) {
     int r = blockIdx.x;
     src += size_t(r) * 4 * hidden;
+    out += size_t(r) * hidden;
     for (int i = threadIdx.x; i < hidden; i += blockDim.x)
-        out[r * hidden + i] = .25f * (float(src[i]) + float(src[i + hidden]) + float(src[i + 2 * hidden]) +
-                                      float(src[i + 3 * hidden]));
+        out[i] = .25f * (float(src[i]) + float(src[i + hidden]) + float(src[i + 2 * hidden]) +
+                         float(src[i + 3 * hidden]));
 }
 
 constexpr int MaxThinkBank = 64;
@@ -214,6 +219,7 @@ struct ThinkSelector {
     struct Entry {
         int row, order;
         uint32_t peak;
+        auto eviction_key() const { return std::tuple{order, peak, row}; }
     };
     std::vector<Entry> pending;
     Recall published;
@@ -252,15 +258,13 @@ struct ThinkSelector {
             Gram g{s.id[0], s.id[1], s.id[2], s.id[3]};
             int order = int(std::find(g.begin(), g.end(), pad) - g.begin());
             if (s.keep && order >= 2 && (!prefix || !prefix->contains(g)) && seen.insert(g).second) {
-                // Preserve the newest 24. Evict the oldest least-specific
-                // entry from the rest, breaking equal orders by donor ID.
+                // Protect the newest 24. Prefer higher order, then peak donor ID,
+                // then newer absolute rows, exactly as in Python.
                 pending.insert(pending.begin(),
                                {row, order, *std::max_element(g.begin(), g.begin() + order)});
                 if (pending.size() > MaxThinkBank) {
-                    auto victim = pending.end() - 1;
-                    for (auto it = pending.begin() + 24; it != pending.end(); ++it)
-                        if (std::pair{it->order, it->peak} < std::pair{victim->order, victim->peak})
-                            victim = it;
+                    auto victim = std::min_element(pending.begin() + 24, pending.end(),
+                        [](const Entry &a, const Entry &b) { return a.eviction_key() < b.eviction_key(); });
                     pending.erase(victim);
                 }
             }
@@ -325,11 +329,11 @@ __host__ __device__ inline float margin_gate(float margin, int winner, int speci
 // both winners even when they originate in the same uneven partition.
 static __global__ void top2(const float *logits, int vocab, Top2 *picks) {
     int t = blockIdx.x, s = blockIdx.y, l = threadIdx.x;
-    int begin = int(int64_t(vocab) * s / gridDim.y), end = int(int64_t(vocab) * (s + 1) / gridDim.y);
+    size_t begin = size_t(vocab) * s / gridDim.y, end = size_t(vocab) * (s + 1) / gridDim.y;
     Pick none{-CUDART_INF_F, INT_MAX};
     Top2 pair{none, none};
-    for (int j = begin + l; j < end; j += 256)
-        pair.add({logits[size_t(t) * vocab + j], j});
+    for (size_t j = begin + l; j < end; j += 256)
+        pair.add({logits[size_t(t) * vocab + j], int(j)});
     __shared__ Top2 tmp[256];
     tmp[l] = pair;
     __syncthreads();
@@ -342,7 +346,7 @@ static __global__ void top2(const float *logits, int vocab, Top2 *picks) {
         __syncthreads();
     }
     if (!l)
-        picks[t * gridDim.y + s] = pair;
+        picks[size_t(t) * gridDim.y + s] = pair;
 }
 
 static __global__ void reduce_gate(const Top2 *picks, int n, int shards, int special, Profile profile,
@@ -371,7 +375,7 @@ inline int open(const M &z, int shards, int special, Profile cfg, M gate, const 
     cfg.validate();
     require(valid_shards(shards) && z.c > 1 && special > 0 && special <= z.c && gate.size() == z.r,
             "invalid gate shape");
-    Device<Top2> picks(z.r * shards);
+    Device<Top2> picks(size_t(z.r) * shards);
     Device<int> active(1);
     CU(cudaMemsetAsync(active.p, 0, sizeof(int)));
     top2<<<dim3(z.r, shards), 256>>>(z.p, z.c, picks.p);
@@ -379,10 +383,10 @@ inline int open(const M &z, int shards, int special, Profile cfg, M gate, const 
     return active.cpu()[0];
 }
 
-static __global__ void scale_delta(float *dh, const float *gate, int n, int hidden) {
+static __global__ void scale_delta(float *dh, const float *gate, size_t n, int hidden) {
     EACH(i, n) dh[i] = gate[i / hidden] ? gate[i / hidden] * dh[i] : 0.f;
 }
-static __global__ void add_logits(float *base, const float *delta, const float *gate, int n, int vocab,
+static __global__ void add_logits(float *base, const float *delta, const float *gate, size_t n, int vocab,
                                   int special) {
     EACH(i, n) if (gate[i / vocab] && i % vocab < special) base[i] += delta[i];
 }
@@ -424,7 +428,7 @@ struct Weights {
 };
 
 static __global__ void unit_rms(const float *x, float *out, int h) {
-    int off = blockIdx.x * h;
+    size_t off = size_t(blockIdx.x) * h;
     float ss = 0;
     for (int j = threadIdx.x; j < h; j += 256)
         ss += x[off + j] * x[off + j];
@@ -439,7 +443,7 @@ inline M normalized(M x) {
 }
 
 static __global__ void norm(float *x, const float *gamma, const float *bias = nullptr) {
-    int i = blockIdx.x * B + threadIdx.x, j = i % J;
+    size_t i = size_t(blockIdx.x) * B + threadIdx.x, j = i % J;
     float v = x[i] + (bias ? bias[j] : 0.f);
     __shared__ float sums[2];
     float ss = warp_sum(v * v);
@@ -448,7 +452,7 @@ static __global__ void norm(float *x, const float *gamma, const float *bias = nu
     __syncthreads();
     x[i] = v * rsqrtf((sums[0] + sums[1]) / B + Eps) * gamma[j];
 }
-static __global__ void activate(float *v, int n) {
+static __global__ void activate(float *v, size_t n) {
     EACH(i, n) v[i] *= sigmoid(v[i]);
 }
 
@@ -469,7 +473,8 @@ static __global__ void attend(View bank, Attention f, int limit, int start, cons
                               int prompt = 0, const Recall *recall = nullptr, const float *rho = nullptr,
                               const float *brho = nullptr) {
     int r = blockIdx.x, a = threadIdx.x / 32, l = threadIdx.x % 32;
-    int j = a * B + l, i = r * J + j, idx = r * A + a;
+    int j = a * B + l;
+    size_t i = size_t(r) * J + j, idx = size_t(r) * A + a;
     if (recall && (!f.gate[r] || !recall[r].count || !recall[r].cap))
         return;
     if (!f.gate[r]) {
@@ -488,7 +493,7 @@ static __global__ void attend(View bank, Attention f, int limit, int start, cons
     }
     while (row >= 0) {
         if (recall || (row < limit && (a >= Nonlocal || dist >= 2) && bank.keep[row])) {
-            int k = row * J + j;
+            size_t k = size_t(row) * J + j;
             float z = warp_sum(u * bank.keys[k] + v * bank.keys[k + 32]) * .125f +
                       f.bias[a * Buckets + bucket(prompt ? max(0, prompt - 1 - row) : dist)];
             float next = fmaxf(peak, z), old = expf(peak - next), p = expf(z - next);
@@ -550,7 +555,7 @@ static __global__ void folded_mv(const float *corr, const float *mix, float *out
         return;
     float z = 0;
     for (int j = lane; j < J; j += 32)
-        z += corr[r * J + j] * mix[j];
+        z += corr[size_t(r) * J + j] * mix[j];
     z = warp_sum(z);
     if (!lane)
         out[r] = z;
@@ -627,7 +632,18 @@ struct Runtime {
         graph.reset();
 #endif
     }
+    // Install after stage(). Absolute recall positions may include this
+    // query's own row, but never a later candidate in the staged batch.
     void set_plan(const std::vector<Recall> &rows) {
+        require(rows.empty() || rows.size() == size_t(pending), "plan must match staged batch");
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto &r = rows[i];
+            require(r.count >= 0 && r.count <= MaxThinkBank, "invalid recall count");
+            require(std::isfinite(r.scale) && r.scale >= 0 && std::isfinite(r.tau) && r.tau >= 0 &&
+                        r.cap >= 0 && r.cap <= 1 && (!r.count || w.reasoning), "invalid recall settings");
+            for (int j = 0; j < r.count; ++j)
+                require(r.rows[j] >= 0 && r.rows[j] <= committed + int(i), "invalid recall row");
+        }
         plan = rows.empty() ? Device<Recall>{} : Device<Recall>(rows);
         has_recall =
             std::any_of(rows.begin(), rows.end(), [](const Recall &r) { return r.count && r.cap; });
@@ -695,7 +711,7 @@ struct Runtime {
         }
         require(tap.r == n && p.keys.r == n && p.keys.c == J && p.values.r == n && p.values.c == J && live,
                 "invalid bank inputs");
-        int offset = committed * J;
+        size_t offset = size_t(committed) * J;
         M k = keys.view(n, J, offset), v = values.view(n, J, offset);
         CU(cudaMemcpyAsync(keep.p + committed, live, n, cudaMemcpyDeviceToDevice));
         CU(cudaMemcpyAsync(k.p, p.keys.p, size_t(n) * J * 4, cudaMemcpyDeviceToDevice));
@@ -705,10 +721,10 @@ struct Runtime {
             int h = w.uk.c;
             require(tap.c == 3 * h, "expected three tap planes");
             auto planes = tap.view(3 * n, h);
-            int off = 0;
+            size_t off = 0;
             for (auto u : {w.uk, w.uk1, w.uk2}) {
                 mm(normalized(planes.view(n, h, off)), u, false, true, 1, k, 1);
-                off += n * h;
+                off += size_t(n) * h;
             }
         } else
             mm(tap, w.uk, false, true, 1, k, 1);
@@ -733,7 +749,7 @@ struct Runtime {
         if (w.multi && prompt_end)
             limit = std::min(limit, prompt_end);
         attend<<<n, 256>>>({keys.p, values.p, keep.p}, f, limit, committed, parents,
-                           w.multi ? (prompt_end ? prompt_end : limit) : 0);
+                           w.multi ? prompt_end : 0);
         if (has_recall) {
             M qr = mm(hidden, w.qr, false, true), gr = mm(hidden, w.gr, false, true);
             M rho = mm(hidden, w.rho, false, true);
@@ -749,11 +765,25 @@ struct Runtime {
         scale_delta<<<blocks(delta.size()), 256>>>(delta.p, gate.p, delta.size(), delta.c);
         return delta;
     }
+    // Calibration reuses these two steps, projecting a bounded row window
+    // at a time. v3.1 scales the mix before applying the folded head.
+    M projection_input(const M &hidden, const M &gate, const int *parents = nullptr) const {
+        if (!w.multi)
+            return query(hidden, gate, parents);
+        M mix = read_mix(hidden, gate, parents);
+        scale_delta<<<blocks(mix.size()), 256>>>(mix.p, gate.p, mix.size(), J);
+        return mix;
+    }
+    M project_logits(const M &input, const M &lm_head, int first, int n) const {
+        prepare(lm_head);
+        return mm(input.view(n, input.c, size_t(first) * input.c), w.multi ? corr : lm_head, false, true);
+    }
 
     // z already contains the unmodified backbone logits. Never touch closed
     // rows (including signed zeros) or special columns, even on a mixed batch.
     int apply(M z, const M &hidden, const M &lm_head, const int *parents = nullptr) const {
-        require(z.r == hidden.r && z.c == lm_head.r && hidden.c == lm_head.c, "invalid logits shape");
+        require(z.r == pending && z.r == hidden.r && z.c == lm_head.r && hidden.c == lm_head.c,
+                "invalid logits shape");
         if (!profile.alpha)
             return 0;
         prepare(lm_head);
@@ -781,13 +811,7 @@ struct Runtime {
         M gate(z.r, 1);
         int count = open(z, shards, special, profile, gate, plan.p);
         if (count) {
-            M dz;
-            if (w.multi) {
-                M mix = read_mix(hidden, gate, parents);
-                scale_delta<<<blocks(mix.size()), 256>>>(mix.p, gate.p, mix.size(), J);
-                dz = mm(mix, corr, false, true);
-            } else
-                dz = mm(query(hidden, gate, parents), lm_head, false, true);
+            M dz = project_logits(projection_input(hidden, gate, parents), lm_head, 0, z.r);
             add_logits<<<blocks(z.size()), 256>>>(z.p, dz.p, gate.p, z.size(), z.c, special);
         }
         return count;
@@ -807,13 +831,14 @@ struct Runtime {
                 continue;
             int dst = committed + i, src = committed + slot;
             for (float *a : {keys.p, values.p})
-                CU(cudaMemcpyAsync(a + dst * J, a + src * J, J * 4, cudaMemcpyDeviceToDevice));
+                CU(cudaMemcpyAsync(a + size_t(dst) * J, a + size_t(src) * J, J * 4, cudaMemcpyDeviceToDevice));
             CU(cudaMemcpyAsync(keep.p + dst, keep.p + src, 1, cudaMemcpyDeviceToDevice));
         }
         committed += accepted;
         if (profile.alpha && !frozen())
             written = committed;
         pending = 0;
+        set_plan({});
     }
 };
 } // namespace rt

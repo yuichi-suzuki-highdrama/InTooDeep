@@ -5,6 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "MIT"
 description = "InTooDeep — cross-tokenizer episodic memory for frozen language models"
+repository = "https://github.com/yuichi-suzuki-highdrama/InTooDeep"
 include = [
     "/src/**", "/include/**", "/cuda/*.cu", "/cuda/*.cuh", "/cuda/Makefile",
     "/cuda/build_windows.cmd", "/tests/*.rs", "/tests/*.py", "/scripts/*.py",

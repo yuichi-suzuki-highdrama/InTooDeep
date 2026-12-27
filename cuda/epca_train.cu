@@ -103,13 +103,13 @@ M tr(M a) {
 __global__ void regularize(float *a, int n) {
     float trace = 0;
     for (int i = threadIdx.x; i < n; i += 256)
-        trace += a[i * n + i];
+        trace += a[size_t(i) * n + i];
     float reg = .05f * sum256(trace) / n;
     for (int i = threadIdx.x; i < n; i += 256)
-        a[i * n + i] += reg;
+        a[size_t(i) * n + i] += reg;
 }
 __global__ void clear_lower(float *a, int n) {
-    EACH(i, n * n) if (i / n > i % n) a[i] = 0;
+    EACH(i, size_t(n) * n) if (i / n > i % n) a[i] = 0;
 }
 void info(M status) {
     int x;
@@ -125,7 +125,7 @@ M chol(M a) {
     M work(1, l), status(1, 1);
     BL(cusolverDnSpotrf(solver, CUBLAS_FILL_MODE_LOWER, n, a.p, n, work.p, l, (int *)status.p));
     info(status);
-    clear_lower<<<blocks(n * n), 256>>>(a.p, n);
+    clear_lower<<<blocks(size_t(n) * n), 256>>>(a.p, n);
     return a;
 }
 M solve(M u, M rhs, bool transpose = false) {
@@ -152,7 +152,7 @@ M qr(M x) {
     return x;
 }
 __global__ void scale_left(float *x, int width, int rank, const float *s) {
-    EACH(i, rank * width) x[i] *= s[i / width];
+    EACH(i, size_t(rank) * width) x[i] *= s[i / width];
 }
 pair<M, M> randomized_svd(M a, int rank) {
     int q = min({rank + 32, a.r, a.c});
@@ -170,7 +170,7 @@ pair<M, M> randomized_svd(M a, int rank) {
                         nullptr, (int *)status.p));
     info(status);
     M left = mm(rotation, basis, true);
-    scale_left<<<blocks(rank * a.r), 256>>>(left.p, a.r, rank, s.p);
+    scale_left<<<blocks(size_t(rank) * a.r), 256>>>(left.p, a.r, rank, s.p);
     if (rank == requested)
         return {tr(left.view(rank, a.r)), right.view(rank, a.c)};
     // Small models may have a lower intrinsic rank. Keep the same ABI.
@@ -229,11 +229,11 @@ M ridge(const fs::path &file, const Frozen &target, const Frozen &donor) {
 
 __global__ void key_mean(float *out, const float *w, const float *q, const float *k, int D, int E,
                          bool fused) {
-    EACH(i, D * E) {
+    EACH(i, size_t(D) * E) {
         float sum = 0;
         for (int j = 0; j < 4; ++j) {
-            int u = j * D + i / E;
-            sum += q[u] * k[u] * w[(fused ? j * D * E : 0) + i];
+            size_t u = size_t(j) * D + i / E;
+            sum += q[u] * k[u] * w[(fused ? size_t(j) * D * E : 0) + i];
         }
         out[i] = .25f * sum;
     }
@@ -307,7 +307,7 @@ struct Corpus {
     }
 };
 
-__global__ void center(float *x, const float *mean, int size, int width) {
+__global__ void center(float *x, const float *mean, size_t size, int width) {
     EACH(i, size) x[i] -= mean[i % width];
 }
 
@@ -326,7 +326,7 @@ void fit_context(const Corpus &data, Basis &b) {
         total += d.n;
     }
     float scale = 1.f / total;
-    BL(cublasSscal(blas, H, &scale, sum.p, 1));
+    BL(cublasSscal_64(blas, H, &scale, sum.p, 1));
     mm(sum, sum, true, false, -float(total), cov, 1);
     b.mean = sum;
     int r = min(K, H);
@@ -345,7 +345,7 @@ struct Param {
         v.zero();
     }
 };
-__global__ void adam(float *x, const float *g, float *m, float *v, int n, float clip, float lr, float b1,
+__global__ void adam(float *x, const float *g, float *m, float *v, size_t n, float clip, float lr, float b1,
                      float b2) {
     EACH(i, n) {
         float d = g[i] * clip;
@@ -417,7 +417,7 @@ __device__ Two best_two(const float *z, int vocab) {
 
 __global__ void base_scores(const float *z, int vocab, const Target *y, Score *out) {
     int t = blockIdx.x;
-    z += t * vocab;
+    z += size_t(t) * vocab;
     auto p = best_two(z, vocab);
     float sum = 0;
     for (int j = threadIdx.x; j < vocab; j += 256)
@@ -512,9 +512,9 @@ struct Features {
         b.special = special;
         b.x = d.final_state();
         if (multi) {
-            b.prompt = d.prompt ? d.prompt : d.n;
+            b.prompt = d.prompt;
             M x(d.n, d.width);
-            int offset = 0;
+            size_t offset = 0;
             for (auto dest : {&b.ctx, &b.tap1, &b.tap2}) {
                 CU(cudaMemcpy(x.p, d.tap + offset, x.count * 4, cudaMemcpyHostToDevice));
                 *dest = rt::normalized(x);
@@ -557,7 +557,7 @@ __global__ void rms(const float *x, const float *gamma, float *out, float *dx, f
     __syncthreads();
     dx[i] = inv * (d - v * inv * inv * (sums[0] + sums[1]) / B);
 }
-__global__ void silu(float *x, float *y, int n, bool back) {
+__global__ void silu(float *x, float *y, size_t n, bool back) {
     EACH(i, n) {
         float a = x[i], s = sigmoid(a);
         if (back)
@@ -722,8 +722,8 @@ struct Model {
             }
         }
         float scale = Folded;
-        BL(cublasScopy(blas, P.size(), P.p, 1, Wo.x.p, 1));
-        BL(cublasSscal(blas, P.size(), &scale, Wo.x.p, 1));
+        BL(cublasScopy_64(blas, P.size(), P.p, 1, Wo.x.p, 1));
+        BL(cublasSscal_64(blas, P.size(), &scale, Wo.x.p, 1));
     }
     Attn fields(Cache &f) {
         return {f.qn.p,   f.kn.p, f.v.p,   f.gate.p, bg.x.p, bias.x.p,
@@ -752,7 +752,7 @@ struct Model {
         f.act = M(n, K);
         silu<<<blocks(f.act.size()), 256>>>(f.pre.p, f.act.p, f.act.size(), false);
         f.v = M(n, J);
-        BL(cublasScopy(blas, f.v.size(), e.val.p, 1, f.v.p, 1));
+        BL(cublasScopy_64(blas, f.v.size(), e.val.p, 1, f.v.p, 1));
         mm(f.act, V2.x, false, true, 1, f.v, 1);
         f.gate = mm(b.x, Wg.x, false, true);
         f.mix = M(n, J);
@@ -825,7 +825,7 @@ struct Model {
         for (auto &p : params) {
             float norm;
             M g = p.second->g;
-            BL(cublasSnrm2(blas, g.size(), g.p, 1, &norm));
+            BL(cublasSnrm2_64(blas, g.size(), g.p, 1, &norm));
             ss += double(norm) * norm;
         }
         require(isfinite(ss), "nonfinite gradient");
@@ -895,7 +895,7 @@ __global__ void null_grad(float *dh, const float *x, const float *delta, const T
 // During training and export, special logits retain their original mass
 // in the full denominator. Their derivative through the adapter is zero.
 __global__ void combine_logits(const float *base, float *z, const Target *y, int vocab, int special,
-                               int count) {
+                               size_t count) {
     EACH(i, count)
     z[i] = (i % vocab < special && y[i / vocab].u) ? fmaf(y[i / vocab].u, z[i], base[i]) : base[i];
 }
@@ -917,8 +917,8 @@ __global__ void loss_grad(const float *base, float *z, const Target *labels, int
                           const float *control, float *contrast) {
     int t = blockIdx.x, l = threadIdx.x;
     Target y = labels[t];
-    z += t * vocab;
-    base += t * vocab;
+    z += size_t(t) * vocab;
+    base += size_t(t) * vocab;
     auto a = best_two(base, vocab), b = best_two(z, vocab);
     float p = 0, q = 0;
     for (int j = l; j < vocab; j += 256) {
@@ -939,7 +939,7 @@ __global__ void loss_grad(const float *base, float *z, const Target *labels, int
         if (shuffled) {
             hinge = -contrast[t];
         } else {
-            control += t * vocab;
+            control += size_t(t) * vocab;
             float advantage = (z[gold] - z[rival]) - (control[gold] - control[rival]);
             float d = weight * y.weight * fmaxf(0.f, .35f - advantage);
             if (!l)
@@ -1178,15 +1178,15 @@ __global__ void sweep(const float *z, const float *dz, const Score *base, const 
     int t = blockIdx.x, l = threadIdx.x, k = blockIdx.y;
     auto c = grid[k];
     Score b = base[t];
-    auto &result = out[k * gridDim.x + t];
+    auto &result = out[size_t(k) * gridDim.x + t];
     float g = rt::margin_gate(b.margin, int(b.top), special, {c.alpha, c.tau, width});
     if (!g) {
         if (!l)
             result = {b.nll, b.top};
         return;
     }
-    z += t * vocab;
-    dz += t * vocab;
+    z += size_t(t) * vocab;
+    dz += size_t(t) * vocab;
     Best best{-CUDART_INF_F, vocab};
     for (int j = l; j < vocab; j += 256) {
         Best x{j < special ? fmaf(g, dz[j], z[j]) : z[j], j};
@@ -1250,6 +1250,11 @@ void calibrate(const Options &o, const Corpus &data, const Tables &t, M head) {
     Device<Choice> device_grid(grid);
     vector<Metrics> real(grid.size()), shuf(grid.size());
     Projector projector(w.f, w.wk, o.shards);
+    int capacity = 0;
+    for (const Doc &d : data.docs)
+        capacity = max(capacity, d.n);
+    rt::Runtime bank(w, capacity, m.special_base, o.shards);
+    bank.prepare(head);
     for (const Doc &d : data.docs) {
         auto rows = t.select(d.tokens, 0, d.n, w.multi && m.rho_cap ? 0 : d.prompt);
         auto plan = make_plan(d, t, rows, m);
@@ -1259,8 +1264,7 @@ void calibrate(const Options &o, const Corpus &data, const Tables &t, M head) {
         Device<Byte> live(rows.live);
         M x = d.final_state(), tap(d.n, d.width * data.h.version);
         CU(cudaMemcpy(tap.p, d.tap, tap.count * 4, cudaMemcpyHostToDevice));
-        rt::Runtime bank(w, d.n, m.special_base, o.shards);
-        M residual[2];
+        M inputs[2];
         vector<Target> labels(d.n);
         for (int j = 0; j < d.n; ++j) {
             labels[j].gold = float(d.tokens[j + 1]);
@@ -1269,10 +1273,11 @@ void calibrate(const Options &o, const Corpus &data, const Tables &t, M head) {
         M y = upload(labels);
         for (int c = 0; c < 2; ++c) {
             bank.begin({1, m.tau_margin, m.delta_margin, c != 0});
-            bank.prompt_end = d.prompt ? d.prompt : d.n;
-            bank.set_plan(plan);
+            bank.prompt_end = d.prompt;
             bank.stage(d.n, tap, projector.apply(t, rows, c != 0), live.p);
-            residual[c] = bank.query(x, M(d.n, 1, scales));
+            bank.set_plan(plan);
+            inputs[c] = bank.projection_input(x, M(d.n, 1, scales));
+            bank.commit(d.n);
         }
         for (int first = 0; first < d.n; first += 256) {
             int n = min(256, d.n - first), H = head.c;
@@ -1281,7 +1286,7 @@ void calibrate(const Options &o, const Corpus &data, const Tables &t, M head) {
             base_scores<<<n, 256>>>(z.p, head.r, target, (Score *)base.p);
             auto baseline = download<Score>(base);
             for (int c = 0; c < 2; ++c) {
-                M dz = mm(residual[c].view(n, H, first * H), head, false, true);
+                M dz = bank.project_logits(inputs[c], head, first, n);
                 M results(int(grid.size()) * n, 2);
                 sweep<<<dim3(n, unsigned(grid.size())), 256>>>(z.p, dz.p, (Score *)base.p, target,
                                                                device_grid.p, head.r, m.special_base,
