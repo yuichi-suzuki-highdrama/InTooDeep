@@ -23,7 +23,7 @@ def model_files(target, path):
                          "{% endfor %}{% if add_generation_prompt %}a{% endif %}")
     model = LlamaForCausalLM(LlamaConfig(
         vocab_size=len(tok), hidden_size=H, intermediate_size=96,
-        num_attention_heads=4, num_key_value_heads=4, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=4, num_hidden_layers=3,
         bos_token_id=0, eos_token_id=1, pad_token_id=2, tie_word_embeddings=False,
     )).eval()
     model.save_pretrained(path)
@@ -123,6 +123,26 @@ def smoke(root):
     print("PASS Transformers generate, prompt freeze, disabled parity and hook removal")
     with hook.attach(model, *paths) as adapter:
         check_http(root, tok, adapter)
+
+    multi = root / "three"
+    run("dump", "--target-model", target, "--bridge", bridge, "--donor-engram", tables,
+        "--corpus", corpus, "--out-dir", multi, "--arch", "v31", "--tap-layers", "0,1,2",
+        "--special-base", SPECIAL, "--hook", ROOT / "scripts/vllm_epca_hook.py",
+        "--python", sys.executable, "--device", "cpu")
+    raw = (multi / "sequences.bin").read_bytes()
+    n = struct.unpack_from("<I", raw, 56)[0] - 1
+    planes = np.frombuffer(raw, "<f4", offset=64+4*(2*n+1)).reshape(4,n,H)
+    with torch.inference_mode():
+        tokens = torch.tensor([tok.encode(docs[0]["text"], add_special_tokens=False)[:-1]])
+        states = model(input_ids=tokens, use_cache=False, output_hidden_states=True).hidden_states
+        for plane, state in zip(planes, states, strict=True):
+            np.testing.assert_allclose(plane, state[0].numpy(), atol=2e-6, rtol=1e-5)
+    run("train", "--exe", TRAINER, "--cache", multi, "--bridge", bridge, "--epochs", 1,
+        "--out", multi / "model.epca")
+    with hook.attach(model, multi / "model.epca", *paths[1:]) as adapter:
+        assert adapter.generate(ids, **options).shape == expected.shape
+        assert adapter.memory.meta["layers"] == (0, 1, 2)
+    print("PASS Transformers v3.1 layer entry capture and generation")
 
 
 if __name__ == "__main__":

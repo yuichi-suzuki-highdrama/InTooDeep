@@ -20,6 +20,9 @@ struct Options {
     fs::path cache, head, bridge, donor, out, weights, report;
     int shards = 1, epochs = 24;
     float lr = 3e-4f, kl_shuf = 1.5f, kl_retain = 2.5f;
+    string arch, taps;
+    int think_open = 120029, think_close = 120030;
+    float cap = 0, margin_weight = .5f, margin_target = .5f;
     double max_loss_rate = .002;
     Options(int argc, char **argv) {
         set<string> seen;
@@ -28,7 +31,21 @@ struct Options {
             require(i + 1 < argc && seen.insert(key).second, "missing or duplicate " + key);
             string v = argv[i + 1];
             size_t used = v.size();
-            if (key == "--cache")
+            if (key == "--arch")
+                arch = v;
+            else if (key == "--tap-layers")
+                taps = v;
+            else if (key == "--rho-cap")
+                cap = stof(v, &used);
+            else if (key == "--margin-weight")
+                margin_weight = stof(v, &used);
+            else if (key == "--margin-target")
+                margin_target = stof(v, &used);
+            else if (key == "--think-open")
+                think_open = stoi(v, &used);
+            else if (key == "--think-close")
+                think_close = stoi(v, &used);
+            else if (key == "--cache")
                 cache = v;
             else if (key == "--head")
                 head = v;
@@ -58,6 +75,9 @@ struct Options {
                 throw runtime_error("unknown argument " + key);
             require(!v.empty() && used == v.size(), "invalid " + key);
         }
+        require(cap >= 0 && cap <= 1 && isfinite(margin_target + margin_weight) && margin_target >= 0 &&
+                    margin_weight >= 0,
+                "invalid margin or trust cap");
         require(!cache.empty() && !head.empty() && !bridge.empty() && !donor.empty() &&
                     (weights.empty() ? !out.empty() : !report.empty()) && valid_shards(shards) &&
                     epochs > 0 && isfinite(lr) && lr > 0 && isfinite(kl_shuf) && kl_shuf >= 0 &&
@@ -271,7 +291,7 @@ struct Corpus {
             off += 8;
             require(len >= 2 && len <= 4097 && prompt >= 0 && prompt <= len, "document length");
             int n = len - 1;
-            size_t bytes = 4ull * (len + n + 2ull * n * h.hidden);
+            size_t bytes = 4ull * (len + n + (h.version + 1ull) * n * h.hidden);
             require(bytes <= file.size - off, "truncated states");
             auto ids = reinterpret_cast<const int *>(file.p + off);
             auto weights = reinterpret_cast<const float *>(ids + len);
@@ -280,7 +300,7 @@ struct Corpus {
                 require(unsigned(ids[i]) < h.vocab, "target token range");
             for (int i = 0; i < n; ++i)
                 require(isfinite(weights[i]) && weights[i] >= 0, "invalid CE weight");
-            docs.push_back({n, prompt, ids, weights, tap, tap + n * h.hidden, int(h.hidden)});
+            docs.push_back({n, prompt, ids, weights, tap, tap + h.version * n * h.hidden, int(h.hidden)});
             off += bytes;
         }
         require(!docs.empty(), "empty sequence cache");
@@ -414,12 +434,25 @@ vector<Score> scores(M z, M labels) {
     return download<Score>(out);
 }
 
+vector<rt::Recall> make_plan(const Doc &d, const Tables &tables, const Rows &rows, const EpcaManifest &m) {
+    vector<rt::Recall> plan;
+    if (m.version == 31 && m.rho_cap) {
+        rt::ThinkSelector selector;
+        for (int i = 0; i < d.n; ++i)
+            plan.push_back(selector.advance(d.tokens[i], rows.suffixes[i], i, tables.h.pad_id, m, {},
+                                            !d.prompt || i < d.prompt));
+    }
+    return plan;
+}
+
 struct Inputs {
     M val, key;
 };
 struct Batch {
     int n = 0, special = INT_MAX;
-    M x, ctx, labels;
+    M x, ctx, labels, tap1, tap2;
+    int prompt = 0;
+    Device<rt::Recall> plan;
     Inputs real, shuf;
     vector<Target> y;
 };
@@ -429,13 +462,20 @@ struct Batch {
 struct Features {
     vector<float> v[2], k[2], ctx;
     vector<Target> labels;
+    vector<rt::Recall> plan;
+    bool multi = false;
     void init(const Doc &d, const Basis &basis, const Tables &t, const Projector &projector, M head,
-              int special) {
-        M x(d.n, d.width);
-        CU(cudaMemcpy(x.p, d.tap, x.count * 4, cudaMemcpyHostToDevice));
-        center<<<blocks(x.size()), 256>>>(x.p, basis.mean.p, x.size(), d.width);
-        ctx = mm(x, basis.C, false, true).cpu();
-        auto rows = t.select(d.tokens, 0, d.n, d.prompt);
+              int special, const EpcaManifest &meta) {
+        multi = meta.version == 31;
+        M x;
+        if (!multi) {
+            x = M(d.n, d.width);
+            CU(cudaMemcpy(x.p, d.tap, x.count * 4, cudaMemcpyHostToDevice));
+            center<<<blocks(x.size()), 256>>>(x.p, basis.mean.p, x.size(), d.width);
+            ctx = mm(x, basis.C, false, true).cpu();
+        }
+        auto rows = t.select(d.tokens, 0, d.n, multi && meta.rho_cap ? 0 : d.prompt);
+        plan = make_plan(d, t, rows, meta);
         for (int c = 0; c < 2; ++c) {
             auto p = projector.apply(t, rows, c != 0);
             v[c] = p.values.cpu();
@@ -446,7 +486,7 @@ struct Features {
         for (int i = 0; i < d.n; ++i) {
             labels[i].gold = float(d.tokens[i + 1]);
             labels[i].weight = d.weights[i];
-            labels[i].keep = float(rows.live[i]);
+            labels[i].keep = float(rows.live[i] && (!d.prompt || i < d.prompt));
         }
         M y = upload(labels);
         for (int i = 0; i < d.n; i += 256) {
@@ -461,6 +501,8 @@ struct Features {
                 l.margin = s.margin;
                 // Smooth uncertainty for training, hard thresholds at calibration.
                 l.u = s.top >= special ? 0.f : 1.f / (1.f + expf(s.margin - 4.f));
+                if (!plan.empty())
+                    l.u *= plan[i + j].scale;
             }
         }
     }
@@ -469,7 +511,19 @@ struct Features {
         b.n = d.n;
         b.special = special;
         b.x = d.final_state();
-        b.ctx = M(d.n, K, ctx);
+        if (multi) {
+            b.prompt = d.prompt ? d.prompt : d.n;
+            M x(d.n, d.width);
+            int offset = 0;
+            for (auto dest : {&b.ctx, &b.tap1, &b.tap2}) {
+                CU(cudaMemcpy(x.p, d.tap + offset, x.count * 4, cudaMemcpyHostToDevice));
+                *dest = rt::normalized(x);
+                offset += x.size();
+            }
+            if (any_of(plan.begin(), plan.end(), [](const rt::Recall &r) { return r.count && r.cap; }))
+                b.plan = Device<rt::Recall>(plan);
+        } else
+            b.ctx = M(d.n, K, ctx);
         b.y = labels;
         b.labels = upload(labels);
         b.real = {M(d.n, J, v[0]), M(d.n, K, k[0])};
@@ -519,7 +573,8 @@ struct Adj {
     float *q, *k, *v, *gate, *gb, *bias, *sink, *sb, *mix;
 };
 template <bool back>
-__global__ void attention(Attn f, Adj d, const Target *y, int n, bool local, float null_scale) {
+__global__ void attention(Attn f, Adj d, const Target *y, int n, bool local, float null_scale,
+                          int prompt = 0, const rt::Recall *recall = nullptr) {
     int idx = blockIdx.x * 8 + threadIdx.x / 32;
     if (idx >= n * A)
         return;
@@ -544,10 +599,16 @@ __global__ void attention(Attn f, Adj d, const Target *y, int n, bool local, flo
         avg = dot + p * dsink;
     }
     int end = !local && a < Nonlocal ? t - 2 : t;
-    for (int b = start; b <= end; b++) {
-        if (!y[b].keep)
+    if (recall) {
+        start = 0;
+        end = recall[t].count - 1;
+    } else if (prompt)
+        end = min(end, prompt - 1);
+    for (int slot = start; slot <= end; ++slot) {
+        int b = recall ? recall[t].rows[slot] : slot;
+        if (!recall && !y[b].keep)
             continue;
-        int m = b * J + j, dist = a * 8 + bucket(t - b);
+        int m = b * J + j, dist = a * 8 + bucket(recall ? slot : (prompt ? prompt - 1 - b : t - b));
         float k0 = f.k[m], k1 = f.k[m + 32], v0 = f.v[m], v1 = f.v[m + 32];
         float z = warp_sum(q0 * k0 + q1 * k1) * .125f + f.bias[dist];
         if constexpr (back) {
@@ -586,12 +647,45 @@ __global__ void attention(Attn f, Adj d, const Target *y, int n, bool local, flo
         }
     }
 }
+// The R bank shares the key and value transforms. Combine its gated
+// read only after the two independent softmaxes, then backpropagate
+// through both the trust sigmoid and the shared donor rows.
+template <bool back>
+__global__ void trust(float *mix, const float *p, const float *r, const float *rho, const float *bias,
+                      const rt::Recall *plan, float *dr, float *dlogit, float *db) {
+    int h = blockIdx.x, a = h % A, i = h * B + threadIdx.x;
+    float s = sigmoid(rho[h] + bias[a]), weight = s * plan[h / A].cap;
+    if constexpr (back) {
+        dr[i] = mix[i] * weight;
+        float d = warp_sum(dr[i] * r[i]) * (1 - s);
+        __shared__ float partial[2];
+        if (!(threadIdx.x % 32))
+            partial[threadIdx.x / 32] = d;
+        __syncthreads();
+        if (!threadIdx.x) {
+            dlogit[h] = partial[0] + partial[1];
+            atomicAdd(db + a, dlogit[h]);
+        }
+    } else
+        mix[i] = p[i] + weight * r[i];
+}
+struct ReasonParams {
+    Param q, gq, g, bg, bias, sink, sb, rho, brho;
+    explicit ReasonParams(int h)
+        : q(normal(J, h, 1.f / sqrtf(h))), gq(constant(1, J, 1)), g(constant(A, h, 0)),
+          bg(constant(1, A, -1)), bias(constant(A, 8, 0)), sink(constant(A, B, 0)),
+          sb(constant(1, A, 1.5f)), rho(constant(A, h, 0)), brho(constant(1, A, 0)) {}
+};
 struct Cache {
     M q, k, qn, kn, v, pre, act, gate, mix, logz, ps, delta;
+    M qr, qrn, gr, rho, mr, lr, pr, combined;
 };
 struct Model {
     int H;
-    bool local;
+    bool local, multi;
+    float margin_weight = 0, margin_target = 0;
+    unique_ptr<Param> uk1, uk2, bk;
+    unique_ptr<ReasonParams> R;
     Param WQ{normal(J, H, 1.f / sqrtf(H))}, UK{normal(J, K, 1.f / sqrtf(K))},
         WK{normal(J, K, 1.f / sqrtf(K))};
     Param gQ{constant(1, J, 1)}, gK{constant(1, J, 1)}, bias{constant(A, 8, 0)}, sink{constant(A, B, 0)},
@@ -602,7 +696,31 @@ struct Model {
         {"W_Q", &WQ},         {"U_K", &UK},        {"W_K", &WK},       {"gamma_Q", &gQ}, {"gamma_K", &gK},
         {"dist_bias", &bias}, {"sink_key", &sink}, {"sink_bias", &sb}, {"W_V1", &V1},    {"W_V2", &V2},
         {"W_g", &Wg},         {"b_g", &bg},        {"W_out", &Wo}};
-    Model(bool local_, M P) : H(P.r), local(local_), Wo(M(H, J)) {
+    Model(bool local_, M P, bool v31 = false, bool reason = false)
+        : H(P.r), local(local_), multi(v31), Wo(M(H, J)) {
+        if (multi) {
+            auto semantic = [&]() { return normal(J, H, 1.f / sqrtf(3.f * H)); };
+            UK = Param(semantic());
+            uk1 = make_unique<Param>(semantic());
+            uk2 = make_unique<Param>(semantic());
+            bk = make_unique<Param>(constant(1, J, 0));
+            params[1].first = "U_K_tap_0";
+            params[5].first = "pos_bias_P";
+            params.insert(params.end(),
+                          {{"U_K_tap_1", uk1.get()}, {"U_K_tap_2", uk2.get()}, {"b_K", bk.get()}});
+            if (reason) {
+                R = make_unique<ReasonParams>(H);
+                params.insert(params.end(), {{"W_Q_R", &R->q},
+                                             {"gamma_Q_R", &R->gq},
+                                             {"W_g_R", &R->g},
+                                             {"b_g_R", &R->bg},
+                                             {"pos_bias_R", &R->bias},
+                                             {"sink_key_R", &R->sink},
+                                             {"sink_bias_R", &R->sb},
+                                             {"W_rho", &R->rho},
+                                             {"b_rho", &R->brho}});
+            }
+        }
         float scale = Folded;
         BL(cublasScopy(blas, P.size(), P.p, 1, Wo.x.p, 1));
         BL(cublasSscal(blas, P.size(), &scale, Wo.x.p, 1));
@@ -611,11 +729,20 @@ struct Model {
         return {f.qn.p,   f.kn.p, f.v.p,   f.gate.p, bg.x.p, bias.x.p,
                 sink.x.p, sb.x.p, f.mix.p, f.logz.p, f.ps.p};
     }
+    Attn reason_fields(Cache &f) {
+        return {f.qrn.p,     f.kn.p,    f.v.p,  f.gr.p, R->bg.x.p, R->bias.x.p,
+                R->sink.x.p, R->sb.x.p, f.mr.p, f.lr.p, f.pr.p};
+    }
     Cache forward(Batch &b, Inputs e) {
         int n = b.n;
         Cache f;
         f.q = mm(b.x, WQ.x, false, true);
         f.k = mm(b.ctx, UK.x, false, true);
+        if (multi) {
+            mm(b.tap1, uk1->x, false, true, 1, f.k, 1);
+            mm(b.tap2, uk2->x, false, true, 1, f.k, 1);
+            mm(constant(n, 1, 1), bk->x, false, false, 1, f.k, 1);
+        }
         mm(e.key, WK.x, false, true, 1, f.k, 1);
         f.qn = M(n, J);
         f.kn = M(n, J);
@@ -631,8 +758,24 @@ struct Model {
         f.mix = M(n, J);
         f.logz = M(n, A);
         f.ps = M(n, A);
-        attention<false><<<n, 256>>>(fields(f), Adj{}, (Target *)b.labels.p, n, local, 0);
-        f.delta = mm(f.mix, Wo.x, false, true);
+        attention<false><<<n, 256>>>(fields(f), Adj{}, (Target *)b.labels.p, n, local, 0, b.prompt);
+        f.combined = f.mix;
+        if (R && b.plan.p) {
+            f.qr = mm(b.x, R->q.x, false, true);
+            f.qrn = M(n, J);
+            rms<<<n * A, B>>>(f.qr.p, R->gq.x.p, f.qrn.p, nullptr, nullptr);
+            f.gr = mm(b.x, R->g.x, false, true);
+            f.rho = mm(b.x, R->rho.x, false, true);
+            f.mr = M(n, J);
+            f.lr = M(n, A);
+            f.pr = M(n, A);
+            attention<false>
+                <<<n, 256>>>(reason_fields(f), Adj{}, (Target *)b.labels.p, n, false, 0, 0, b.plan.p);
+            f.combined = M(n, J);
+            trust<false><<<n * A, B>>>(f.combined.p, f.mix.p, f.mr.p, f.rho.p, R->brho.x.p, b.plan.p,
+                                       nullptr, nullptr, nullptr);
+        }
+        f.delta = mm(f.combined, Wo.x, false, true);
         return f;
     }
     void zero() {
@@ -642,17 +785,34 @@ struct Model {
     void backward(Batch &b, Inputs e, Cache &f, M dh, bool shuffled) {
         int n = b.n;
         auto grad = [](Param &p, M d, M x) { mm(d, x, true, false, 1, p.g, 1); };
-        grad(Wo, dh, f.mix);
+        grad(Wo, dh, f.combined);
         M dMix = mm(dh, Wo.x), dq(n, J), dk(n, J), dv(n, J), dg(n, A);
         dk.zero();
         dv.zero();
         Adj d = {dq.p, dk.p, dv.p, dg.p, bg.g.p, bias.g.p, sink.g.p, sb.g.p, dMix.p};
-        attention<true>
-            <<<n, 256>>>(fields(f), d, (Target *)b.labels.p, n, local, shuffled ? 1.f / (n * A) : 0.f);
+        attention<true><<<n, 256>>>(fields(f), d, (Target *)b.labels.p, n, local,
+                                    shuffled ? 1.f / (n * A) : 0.f, b.prompt);
         grad(Wg, dg, b.x);
         rms<<<n * A, B>>>(f.q.p, gQ.x.p, dq.p, dq.p, gQ.g.p);
-        rms<<<n * A, B>>>(f.k.p, gK.x.p, dk.p, dk.p, gK.g.p);
         grad(WQ, dq, b.x);
+        if (f.mr.p) {
+            M dr(n, J), du(n, A);
+            trust<true><<<n * A, B>>>(dMix.p, nullptr, f.mr.p, f.rho.p, R->brho.x.p, b.plan.p, dr.p, du.p,
+                                      R->brho.g.p);
+            grad(R->rho, du, b.x);
+            Adj r{dq.p, dk.p, dv.p, dg.p, R->bg.g.p, R->bias.g.p, R->sink.g.p, R->sb.g.p, dr.p};
+            attention<true>
+                <<<n, 256>>>(reason_fields(f), r, (Target *)b.labels.p, n, false, 0, 0, b.plan.p);
+            grad(R->g, dg, b.x);
+            rms<<<n * A, B>>>(f.qr.p, R->gq.x.p, dq.p, dq.p, R->gq.g.p);
+            grad(R->q, dq, b.x);
+        }
+        rms<<<n * A, B>>>(f.k.p, gK.x.p, dk.p, dk.p, gK.g.p);
+        if (multi) {
+            grad(*uk1, dk, b.tap1);
+            grad(*uk2, dk, b.tap2);
+            grad(*bk, constant(n, 1, 1), dk);
+        }
         grad(UK, dk, b.ctx);
         grad(WK, dk, e.key);
         grad(V2, dv, f.act);
@@ -684,8 +844,29 @@ rt::Weights export_weights(Model &m, Basis &basis) {
         w.f[s] = basis.F[s];
         w.wk[s] = mm(columns(m.WK.x, s * K / 2, K / 2), basis.G[s]);
     }
-    w.uk = mm(m.UK.x, basis.C);
-    w.bk = mm(basis.mean, w.uk, false, true, -1);
+    if (m.multi) {
+        w.multi = true;
+        w.uk = m.UK.x;
+        w.uk1 = m.uk1->x;
+        w.uk2 = m.uk2->x;
+        w.bk = m.bk->x;
+        if (m.R) {
+            w.reasoning = true;
+            auto &r = *m.R;
+            w.qr = r.q.x;
+            w.gqr = r.gq.x;
+            w.gr = r.g.x;
+            w.bgr = r.bg.x;
+            w.br = r.bias.x;
+            w.sr = r.sink.x;
+            w.sbr = r.sb.x;
+            w.rho = r.rho.x;
+            w.brho = r.brho.x;
+        }
+    } else {
+        w.uk = mm(m.UK.x, basis.C);
+        w.bk = mm(basis.mean, w.uk, false, true, -1);
+    }
     w.wq = m.WQ.x;
     w.gq = m.gQ.x;
     w.gk = m.gK.x;
@@ -732,7 +913,8 @@ M logits(Batch &b, Cache &f, M head, int start, int n, M base = {}) {
 // The CE hinge protects already correct labels. Background rows (weight
 // zero) retain the base distribution. Shuffled rows have no CE target.
 __global__ void loss_grad(const float *base, float *z, const Target *labels, int vocab, int special,
-                          float inv_n, float kl, bool shuffled) {
+                          float inv_n, float kl, bool shuffled, float weight, float target,
+                          const float *control, float *contrast) {
     int t = blockIdx.x, l = threadIdx.x;
     Target y = labels[t];
     z += t * vocab;
@@ -748,11 +930,31 @@ __global__ void loss_grad(const float *base, float *z, const Target *labels, int
     int gold = int(y.gold);
     float ce = b.first.z - z[gold] + logf(q);
     float w = shuffled ? 0.f : y.weight + float(y.weight && y.correct && ce > y.base_nll) * .5f;
+    int rival = a.first.id == gold ? a.second.id : a.first.id;
+    float gain = (z[gold] - z[rival]) - (base[gold] - base[rival]);
+    float hinge = !shuffled && gain < target ? weight * y.weight : 0;
+    // Differentiate the donor-sensitive squared hinge through both arms.
+    // Save one scalar per row before overwriting logits with derivatives.
+    if (contrast) {
+        if (shuffled) {
+            hinge = -contrast[t];
+        } else {
+            control += t * vocab;
+            float advantage = (z[gold] - z[rival]) - (control[gold] - control[rival]);
+            float d = weight * y.weight * fmaxf(0.f, .35f - advantage);
+            if (!l)
+                contrast[t] = d;
+            hinge += d;
+        }
+    }
     float retain = (shuffled || y.correct || !y.weight) ? kl * y.u : 0.f;
     __syncthreads();
     for (int j = l; j < vocab; j += 256) {
         float pj = expf(base[j] - a.first.z) / p, qj = expf(z[j] - b.first.z) / q;
-        z[j] = j < special ? inv_n * y.u * (w * (qj - float(j == gold)) + retain * (qj - pj)) : 0.f;
+        z[j] = j < special ? inv_n * y.u *
+                                 (w * (qj - float(j == gold)) + retain * (qj - pj) +
+                                  hinge * (float(j == rival) - float(j == gold)))
+                           : 0.f;
     }
 }
 
@@ -765,12 +967,18 @@ void gradients(Model &m, Batch &b, M head, float kl_shuf, float kl_retain) {
     for (int first = 0; first < b.n; first += 256) {
         int n = min(256, b.n - first);
         M base = mm(b.x.view(n, H, first * H), head, false, true);
+        M shuf, contrast;
+        if (m.margin_weight) {
+            shuf = logits(b, s, head, first, n, base);
+            contrast = M(n, 1);
+        }
         for (bool control : {false, true}) {
-            if (control && !kl_shuf)
+            if (control && !kl_shuf && !m.margin_weight)
                 continue;
-            M z = logits(b, control ? s : f, head, first, n, base);
+            M z = control && shuf.p ? shuf : logits(b, control ? s : f, head, first, n, base);
             loss_grad<<<n, 256>>>(base.p, z.p, (Target *)b.labels.p + first, head.r, b.special, 1.f / b.n,
-                                  control ? kl_shuf : kl_retain, control);
+                                  control ? kl_shuf : kl_retain, control, m.margin_weight, m.margin_target,
+                                  shuf.p, contrast.p);
             mm(z, head, false, false, 1, (control ? ds : dh).view(n, H, first * H), float(control));
         }
     }
@@ -806,6 +1014,14 @@ double objective(Model &m, Batch &b, M head, float kl_shuf, float kl_retain) {
         loss += kl_shuf * y.u * kl(q);
         auto row = z.data() + head.r * t;
         if (y.weight) {
+            int gold = int(y.gold), rival = gold ? 0 : 1;
+            for (int j = 0; j < head.r; ++j)
+                if (j != gold && p[j] > p[rival])
+                    rival = j;
+            double gain = double(row[gold]) - row[rival] - p[gold] + p[rival];
+            double advantage = double(row[gold]) - row[rival] - q[gold] + q[rival];
+            double deficit = max(0., .35 - advantage);
+            loss += m.margin_weight * y.weight * (max(0., m.margin_target - gain) + .5 * deficit * deficit);
             double ce_val = lse(row) - row[int(y.gold)];
             loss += y.weight * ce_val + .5 * y.correct * max(0., ce_val - y.base_nll);
         }
@@ -822,7 +1038,7 @@ double objective(Model &m, Batch &b, M head, float kl_shuf, float kl_retain) {
     }
     return loss / b.n;
 }
-void check_grad() {
+void check_grad(bool multi = false) {
     rng.seed(901);
     constexpr int n = 12, H = 768;
     Batch b;
@@ -839,7 +1055,26 @@ void check_grad() {
     M head = normal(37, H, .06f), P = normal(H, J, .19f);
     double worst = 0;
     for (bool local : {false, true}) {
-        Model m(local, P);
+        if (multi && local)
+            break;
+        Model m(local, P, multi, multi);
+        if (multi) {
+            b.ctx = normal(n, H, .6f);
+            b.tap1 = normal(n, H, .6f);
+            b.tap2 = normal(n, H, .6f);
+            b.prompt = 5;
+            vector<rt::Recall> rows(n);
+            for (int i = 6; i < n; ++i) {
+                rows[i].count = i - 4;
+                rows[i].cap = .25f;
+                for (int j = 0; j < rows[i].count; ++j)
+                    rows[i].rows[j] = i - j;
+            }
+            b.plan = Device<rt::Recall>(rows);
+            m.margin_weight = .5f;
+            m.margin_target = 1;
+            m.R->sink.x = normal(A, B, .4f);
+        }
         m.V2.x = normal(J, K, .05f);
         m.sink.x = normal(A, B, .4f);
         m.Wg.x = normal(A, H, .01f);
@@ -874,7 +1109,7 @@ void check_grad() {
                  << " rel_err=" << rel << "\n";
         }
     }
-    require(worst < 2e-3, "gradient check failed");
+    require(worst < (multi ? 1e-3 : 2e-3), "gradient check failed");
     cout << "PASS max rel_err=" << worst << endl;
 }
 
@@ -883,10 +1118,19 @@ rt::Weights train(const Options &o, const Corpus &data, const Tables &t, const F
     auto pi = ridge(o.bridge / "anchors.bin", target, donor);
     Basis basis(o.donor, pi, t.site_dim());
     pi = {};
-    fit_context(data, basis);
+    bool multi = data.h.version == 3;
+    if (!multi)
+        fit_context(data, basis);
+    auto meta = manifest(data.h, t.site_dim(), o.shards, o.cap);
+    meta.think_open = o.think_open;
+    meta.think_close = o.think_close;
     M head = target.load();
     Projector projector(basis.F, basis.G, o.shards);
-    Model model(false, basis.P);
+    Model model(false, basis.P, multi, o.cap > 0);
+    if (multi) {
+        model.margin_weight = o.margin_weight;
+        model.margin_target = o.margin_target;
+    }
     mt19937 order_rng(4321);
     vector<size_t> order(data.docs.size());
     iota(order.begin(), order.end(), 0);
@@ -898,11 +1142,12 @@ rt::Weights train(const Options &o, const Corpus &data, const Tables &t, const F
         for (size_t id : order) {
             const auto &doc = data.docs[id];
             Features temporary;
-            size_t cost = doc.n * ((2 * J + 3 * K) * sizeof(float) + sizeof(Target));
+            size_t cost = doc.n * ((2 * J + 3 * K) * sizeof(float) + sizeof(Target) +
+                                   (o.cap ? sizeof(rt::Recall) : 0));
             auto &stored = cache[id];
             auto &f = stored.labels.empty() && cost > budget ? temporary : stored;
             if (f.labels.empty()) {
-                f.init(doc, basis, t, projector, head, data.h.special_base);
+                f.init(doc, basis, t, projector, head, data.h.special_base, meta);
                 if (&f == &stored)
                     budget -= cost;
             }
@@ -998,16 +1243,21 @@ void calibrate(const Options &o, const Corpus &data, const Tables &t, M head) {
                 m.hidden == expected.hidden && m.special_base == expected.special_base &&
                 m.vocab == expected.vocab && m.site_dim == expected.site_dim &&
                 m.target_base == expected.target_base && m.donor_base == expected.donor_base &&
-                m.tap_layer == expected.tap_layer,
+                m.version == expected.version && m.tap_layer == expected.tap_layer &&
+                (!w.multi || (m.tap_1 == expected.tap_1 && m.tap_2 == expected.tap_2)),
             "weights do not match calibration inputs");
     auto grid = choices();
     Device<Choice> device_grid(grid);
     vector<Metrics> real(grid.size()), shuf(grid.size());
     Projector projector(w.f, w.wk, o.shards);
     for (const Doc &d : data.docs) {
-        auto rows = t.select(d.tokens, 0, d.n, d.prompt);
+        auto rows = t.select(d.tokens, 0, d.n, w.multi && m.rho_cap ? 0 : d.prompt);
+        auto plan = make_plan(d, t, rows, m);
+        vector<float> scales(d.n, 1);
+        for (int i = 0; i < int(plan.size()); ++i)
+            scales[i] = plan[i].scale;
         Device<Byte> live(rows.live);
-        M x = d.final_state(), tap(d.n, d.width);
+        M x = d.final_state(), tap(d.n, d.width * data.h.version);
         CU(cudaMemcpy(tap.p, d.tap, tap.count * 4, cudaMemcpyHostToDevice));
         rt::Runtime bank(w, d.n, m.special_base, o.shards);
         M residual[2];
@@ -1019,8 +1269,10 @@ void calibrate(const Options &o, const Corpus &data, const Tables &t, M head) {
         M y = upload(labels);
         for (int c = 0; c < 2; ++c) {
             bank.begin({1, m.tau_margin, m.delta_margin, c != 0});
+            bank.prompt_end = d.prompt ? d.prompt : d.n;
+            bank.set_plan(plan);
             bank.stage(d.n, tap, projector.apply(t, rows, c != 0), live.p);
-            residual[c] = bank.query(x, constant(d.n, 1, 1));
+            residual[c] = bank.query(x, M(d.n, 1, scales));
         }
         for (int first = 0; first < d.n; first += 256) {
             int n = min(256, d.n - first), H = head.c;
@@ -1129,12 +1381,25 @@ void check_sweep() {
 void run(const Options &o) {
     Tables table(o.donor / "donor.egm", o.bridge / "target_to_donor_lut.bin");
     Corpus data(o.cache, table);
+    bool multi = data.h.version == 3;
+    auto taps = to_string(data.h.tap_layer) + "," + to_string(data.h.reserved & 65535) + "," +
+                to_string(data.h.reserved >> 16);
+    require((o.arch.empty() || o.arch == (multi ? "v31" : "v21")) &&
+                (o.taps.empty() || (multi && taps == o.taps)) &&
+                (!o.cap || (multi && unsigned(o.think_open) < data.h.vocab &&
+                            unsigned(o.think_close) < data.h.vocab && o.think_open != o.think_close)),
+            "architecture, tap layers or reasoning IDs disagree with cache");
     Frozen target(o.head);
     require(target.h.rows == data.h.vocab && target.h.cols == data.h.hidden, "target head mismatch");
     if (!o.weights.empty())
         return calibrate(o, data, table, target.load());
     auto w = train(o, data, table, target);
-    save(o.out, manifest(data.h, table.site_dim(), o.shards), w);
+    auto meta = manifest(data.h, table.site_dim(), o.shards, o.cap);
+    if (multi) {
+        meta.think_open = o.think_open;
+        meta.think_close = o.think_close;
+    }
+    save(o.out, meta, w);
 }
 } // namespace epca::fit
 
@@ -1144,8 +1409,18 @@ int main(int argc, char **argv) try {
     using namespace epca::fit;
     Context device;
     BL(cusolverDnCreate(&solver));
-    if (argc == 2 && std::string(argv[1]) == "--grad-check") {
-        check_grad();
+    if (argc >= 2 && std::string(argv[1]) == "--grad-check") {
+        require(argc == 2 || (argc == 4 && std::string(argv[2]) == "--arch" &&
+                              (std::string(argv[3]) == "v31" || std::string(argv[3]) == "v21")),
+                "use --grad-check [--arch v21|v31]");
+        if (argc == 2 || std::string(argv[3]) == "v21") {
+            std::cout << "EPCA v2.1" << std::endl;
+            check_grad();
+        }
+        if (argc == 2 || std::string(argv[3]) == "v31") {
+            std::cout << "EPCA v3.1" << std::endl;
+            check_grad(true);
+        }
         check_sweep();
     } else
         run(Options(argc, argv));

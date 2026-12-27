@@ -14,7 +14,10 @@ use std::process::{Command, Stdio};
 struct State {
     split: String,
     input_ids: Vec<u32>,
+    #[serde(default)]
     tap: Vec<Vec<f32>>,
+    #[serde(default)]
+    taps: Vec<Vec<Vec<f32>>>,
     final_h: Vec<Vec<f32>>,
     #[serde(default)]
     prompt_len: u32,
@@ -75,6 +78,7 @@ struct Writer<'a> {
     counts: [u64; 2],
     hidden: u32,
     vocab: u32,
+    layers: Vec<u32>,
 }
 
 impl Writer<'_> {
@@ -98,7 +102,7 @@ impl Writer<'_> {
         out.write_all(&ids)?;
         let mut buf = vec![0; 65536];
         let mut pos = 0;
-        let size = (1 + 2 * self.hidden as usize) * (n as usize - 1);
+        let size = (1 + (1 + self.layers.len()) * self.hidden as usize) * (n as usize - 1);
         while pos < size {
             let take = (size - pos).min(buf.len() / 4);
             let part = &mut buf[..4 * take];
@@ -144,7 +148,12 @@ impl Writer<'_> {
             for x in weights {
                 buf.extend(x.to_le_bytes());
             }
-            for plane in [s.tap, s.final_h] {
+            let planes = match self.layers.len() {
+                1 if s.taps.is_empty() => vec![s.tap],
+                3 if s.tap.is_empty() && s.taps.len() == 3 => s.taps,
+                _ => bail!("expected tap for v21 or three taps for v31"),
+            };
+            for plane in planes.into_iter().chain([s.final_h]) {
                 ensure!(
                     (n - 1..=n).contains(&plane.len()),
                     "expected L-1 or L hidden rows"
@@ -169,8 +178,18 @@ impl Writer<'_> {
             .arg(arg(m, "target-model"))
             .arg("--corpus")
             .arg(arg(m, "corpus"))
-            .arg("--tap-layer")
-            .arg(number(m, "tap-layer").to_string())
+            .arg(if self.layers.len() == 3 {
+                "--tap-layers"
+            } else {
+                "--tap-layer"
+            })
+            .arg(
+                self.layers
+                    .iter()
+                    .map(u32::to_string)
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
             .arg("--hidden")
             .arg(self.hidden.to_string())
             .arg("--device")
@@ -202,6 +221,24 @@ impl Writer<'_> {
 }
 
 pub fn dump(m: &ArgMatches) -> Result<Value> {
+    let multi = m.get_one::<String>("arch").is_some_and(|s| s == "v31");
+    let layers = if multi {
+        ensure!(
+            m.value_source("tap-layer") != Some(clap::parser::ValueSource::CommandLine),
+            "use --tap-layers with v31"
+        );
+        extract::tap_layers(
+            m.get_one::<String>("tap-layers")
+                .map_or("11,21,31", String::as_str),
+        )?
+        .to_vec()
+    } else {
+        ensure!(
+            !m.contains_id("tap-layers"),
+            "use --arch v31 for --tap-layers"
+        );
+        vec![number(m, "tap-layer")]
+    };
     let (out, bridge, donor) = (arg(m, "out-dir"), arg(m, "bridge"), arg(m, "donor-engram"));
     let b = json_file(&bridge.join("bridge.json"))?;
     let d = json_file(&donor.join("donor.json"))?;
@@ -231,16 +268,21 @@ pub fn dump(m: &ArgMatches) -> Result<Value> {
         b["lut_tag"] == lut_tag && d["table_tag"] == table_tag,
         "input tag mismatch"
     );
-    let mut hdr = b"EPCASEQ1".to_vec();
+    let format = if multi { "EPCASEQ3" } else { "EPCASEQ1" };
+    let mut hdr = format.as_bytes().to_vec();
     for v in [
-        1,
+        layers.len() as u32,
         hidden,
         vocab,
         special,
         meta_u32(&b, "target_base")?,
         meta_u32(&b, "donor_base")?,
-        number(m, "tap-layer"),
-        0,
+        layers[0],
+        if multi {
+            layers[1] | layers[2] << 16
+        } else {
+            0
+        },
     ] {
         hdr.extend(v.to_le_bytes());
     }
@@ -254,6 +296,7 @@ pub fn dump(m: &ArgMatches) -> Result<Value> {
             let mut writer = Writer {
                 dst: [train, val],
                 counts,
+                layers: layers.clone(),
                 hidden,
                 vocab,
             };
@@ -271,8 +314,11 @@ pub fn dump(m: &ArgMatches) -> Result<Value> {
         })
     })?;
     head.publish()?;
-    let doc = json!({"format":"EPCASEQ1","train":counts[0],"val":counts[1],"vocab":vocab,"hidden":hidden,
+    let mut doc = json!({"format":format,"train":counts[0],"val":counts[1],"vocab":vocab,"hidden":hidden,
         "bridge":relative_to(out,bridge)?,"donor":relative_to(out,donor)?});
+    if multi {
+        doc["tap_layers"] = json!(layers);
+    }
     write_json(&out.join("cache.json"), &doc)?;
     Ok(doc)
 }
@@ -282,11 +328,27 @@ fn verify(path: &Path, seq: &[u8; 56]) -> Result<Value> {
     let u = |i| word(&h, i);
     let f = |i| f32::from_bits(u(i));
     let (hidden, vocab, e) = (u(20), u(24), u(28));
+    let multi = &seq[..8] == b"EPCASEQ3";
+    if multi {
+        ensure!(
+            &h[..8] == b"EPCAW031"
+                && u(8) == 31
+                && matches!(u(16), 19 | 28)
+                && u(68) == 1
+                && u(112) == word(seq, 36)
+                && (0.0..=1.0).contains(&f(116))
+                && (f(116) == 0.
+                    || (u(16) == 28 && u(120) != u(124) && u(120) < vocab && u(124) < vocab)),
+            "invalid v31 adapter"
+        );
+    } else {
+        ensure!(
+            &h[..8] == b"EPCAW001" && u(8) == 1 && u(16) == 17,
+            "invalid v21 adapter"
+        );
+    }
     ensure!(
-        &h[..8] == b"EPCAW001"
-            && u(8) == 1
-            && u(12) == 4096
-            && u(16) == 17
+        u(12) == 4096
             && hidden == word(seq, 12)
             && vocab == word(seq, 16)
             && e > 0
@@ -310,7 +372,7 @@ fn verify(path: &Path, seq: &[u8; 56]) -> Result<Value> {
         "invalid gate or scale"
     );
     let mut offset = 4096;
-    let shapes = [
+    let mut shapes = vec![
         ("F0", 256, e),
         ("W_K0", 512, e),
         ("F1", 256, e),
@@ -329,6 +391,34 @@ fn verify(path: &Path, seq: &[u8; 56]) -> Result<Value> {
         ("b_g", 1, 8),
         ("W_out", hidden, 512),
     ];
+    if multi {
+        for (i, name) in [
+            (4, "U_K_tap_0"),
+            (6, "W_Q_P"),
+            (7, "gamma_Q_P"),
+            (9, "pos_bias_P"),
+            (10, "sink_key_P"),
+            (11, "sink_bias_P"),
+            (14, "W_g_P"),
+            (15, "b_g_P"),
+        ] {
+            shapes[i].0 = name;
+        }
+        shapes.extend([("U_K_tap_1", 512, hidden), ("U_K_tap_2", 512, hidden)]);
+        if u(16) == 28 {
+            shapes.extend([
+                ("W_Q_R", 512, hidden),
+                ("gamma_Q_R", 1, 512),
+                ("W_g_R", 8, hidden),
+                ("b_g_R", 1, 8),
+                ("pos_bias_R", 8, 8),
+                ("sink_key_R", 8, 64),
+                ("sink_bias_R", 1, 8),
+                ("W_rho", 8, hidden),
+                ("b_rho", 1, 8),
+            ]);
+        }
+    }
     for (i, (name, r, c)) in shapes.into_iter().enumerate() {
         let pos = 128 + i * 48;
         let size = u64::from(r) * u64::from(c) * 4;
@@ -365,10 +455,16 @@ fn verify(path: &Path, seq: &[u8; 56]) -> Result<Value> {
         );
         left -= n as u64;
     }
-    Ok(
-        json!({"format":"EPCAW001","tensors":17,"bytes":offset,"shards":u(64),
-        "tau_margin":f(72),"delta_margin":f(76),"alpha":f(80),"folded_scale":f(84)}),
-    )
+    let mut result = json!({
+        "format": if multi {"EPCAW031"} else {"EPCAW001"},
+        "tensors":u(16),"bytes":offset,"shards":u(64),
+        "tau_margin":f(72),"delta_margin":f(76),"alpha":f(80),"folded_scale":f(84)
+    });
+    if multi {
+        result["rho_cap"] = json!(f(116));
+        result["tap_layers"] = json!([u(92), u(112) & 65535, u(112) >> 16]);
+    }
+    Ok(result)
 }
 
 pub fn invoke(m: &ArgMatches, calibrate: bool) -> Result<Value> {
@@ -391,8 +487,12 @@ pub fn invoke(m: &ArgMatches, calibrate: bool) -> Result<Value> {
         root.join("sequences.bin")
     };
     let header = read_prefix::<56>(&seq)?;
+    let multi = &header[..8] == b"EPCASEQ3" && word(&header, 8) == 3;
+    let packed = word(&header, 36);
+    let layers = [word(&header, 32), packed & 65535, packed >> 16];
     ensure!(
-        &header[..8] == b"EPCASEQ1" && word(&header, 8) == 1,
+        (multi && layers[0] < layers[1] && layers[1] < layers[2])
+            || (&header[..8] == b"EPCASEQ1" && word(&header, 8) == 1),
         "invalid sequence header"
     );
     ensure!(
@@ -465,6 +565,38 @@ pub fn invoke(m: &ArgMatches, calibrate: bool) -> Result<Value> {
             .arg(budget.to_string());
         report = Some(file);
     } else {
+        let arch = if multi { "v31" } else { "v21" };
+        ensure!(
+            m.get_one::<String>("arch").is_none_or(|s| s == arch),
+            "architecture disagrees with cache"
+        );
+        if let Some(spec) = m.get_one::<String>("tap-layers") {
+            ensure!(
+                multi && extract::tap_layers(spec)? == layers,
+                "tap layers disagree with cache"
+            );
+        }
+        let cap = string(m, "rho-cap").parse::<f32>()?;
+        ensure!(
+            (0.0..=1.0).contains(&cap) && (multi || cap == 0.),
+            "invalid rho-cap"
+        );
+        if multi {
+            command.args(["--arch", arch, "--rho-cap", string(m, "rho-cap")]);
+            command
+                .arg("--tap-layers")
+                .arg(format!("{},{},{}", layers[0], layers[1], layers[2]));
+            for name in ["think-open", "think-close"] {
+                command
+                    .arg(format!("--{name}"))
+                    .arg(number(m, name).to_string());
+            }
+            for name in ["margin-weight", "margin-target"] {
+                let v = string(m, name).parse::<f32>()?;
+                ensure!(v.is_finite() && v >= 0., "invalid {name}");
+                command.arg(format!("--{name}")).arg(v.to_string());
+            }
+        }
         ensure!(number(m, "epochs") > 0, "epochs must be positive");
         command.arg("--epochs").arg(number(m, "epochs").to_string());
         for name in ["lr", "kl-retain", "kl-shuf"] {
@@ -528,6 +660,7 @@ mod tests {
             counts: [0; 2],
             hidden: 1,
             vocab: 3,
+            layers: vec![13],
         };
         let mut data = vec![0; 20];
         data[8..12].copy_from_slice(&f32::NAN.to_le_bytes());

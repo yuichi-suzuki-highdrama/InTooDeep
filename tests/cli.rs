@@ -204,3 +204,49 @@ fn actual_three_arm_http_requests_and_sign_test() -> Result<()> {
     assert!(!cli(dir, &args)?.status.success());
     Ok(())
 }
+
+#[test]
+fn v31_cli_contract() -> Result<()> {
+    for cmd in ["dump", "train"] {
+        let text = String::from_utf8(cli(Path::new("."), &[cmd, "--help"])?.stdout)?;
+        for flag in ["--arch", "v21", "v31", "--tap-layers"] {
+            assert!(text.contains(flag), "{cmd} missing {flag}");
+        }
+        if cmd == "train" {
+            for flag in [
+                "--rho-cap",
+                "--margin-weight",
+                "--margin-target",
+                "--think-open",
+                "--think-close",
+            ] {
+                assert!(text.contains(flag));
+            }
+        }
+    }
+    let tmp = tempfile::tempdir()?;
+    for spec in ["1,2", "11,11,31", "31,21,11", "1,2,65536"] {
+        let bad = cli(
+            tmp.path(),
+            &[
+                "dump",
+                "--arch",
+                "v31",
+                "--tap-layers",
+                spec,
+                "--target-model",
+                ".",
+                "--bridge",
+                ".",
+                "--donor-engram",
+                ".",
+                "--out-dir",
+                "out",
+                "--corpus",
+                "input",
+            ],
+        )?;
+        assert!(!bad.status.success() && !tmp.path().join("out").exists());
+    }
+    Ok(())
+}

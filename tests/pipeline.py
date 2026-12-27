@@ -217,8 +217,12 @@ def check_report(paths, model, doc, report):
     changes = []
     for shuffle, key in [(False, "nll"), (True, "shuffled_nll")]:
         reader.reset(alpha=1, shuffle=shuffle)
-        reader.append(ids[:cutoff], x[:cutoff])
-        reader.append(ids[cutoff:], None, decode=True)
+        def taps(part):
+            return [torch.tensor(plane)[part] for plane in doc["taps"]] if reader.multi else x[part]
+        reader.append(ids[:cutoff], taps(slice(None, cutoff)))
+        reader.append(ids[cutoff:], taps(slice(cutoff, None)) if reader.cap else None, decode=True)
+        if reader.cap:
+            assert reader.selector.published and not reader.selector.thinking
         assert len(reader.ids) == cutoff and reader.length == len(ids)
         for row in report["grid"]:
             reader.alpha = row["alpha"]
@@ -297,6 +301,82 @@ def check_hooks(paths, model, doc, device):
     print(f"PASS {device} forward hooks, control isolation, prefix reuse, worker projection, removal")
 
 
+def pipeline_v31(root, model, target, tables, bridge):
+    cache = root / "multi"
+    source = root / "three.jsonl"
+    model.cpu()
+    docs = []
+    for line in (root / "states.jsonl").read_text().splitlines():
+        doc = json.loads(line)
+        ids = doc["input_ids"]
+        ids[5], ids[-4] = 28, 29
+        doc["prompt_len"] = 6
+        x = model.embedding(torch.tensor(ids[:-1])).detach()
+        doc.pop("tap")
+        doc.update(taps=[x.tolist(), (x + .1).tolist(), (-x).tolist()], final_h=x.tolist())
+        docs.append(doc)
+    source.write_text("".join(json.dumps(d) + "\n" for d in docs))
+    frame = io.BytesIO()
+    # Run three distinct modules during capture and both attachment modes.
+    class Multi(ToyModel):
+        def forward(self, input_ids, use_cache=False):
+            return self.lm_head(self.layers(self.embedding(input_ids)))
+
+    net = Multi(model.lm_head.weight.detach().numpy())
+    net.layers = nn.Sequential(nn.Identity(), nn.Identity(), nn.Identity())
+    net.embedding = model.embedding
+    hook._frame(net, None, list(net.layers), doc, H, frame)
+    n = len(ids) - 1
+    planes = np.frombuffer(frame.getvalue(), dtype="<f4", offset=12+4*(2*n+1)).reshape(4, n, H)
+    for plane in planes:
+        np.testing.assert_array_equal(plane, doc["final_h"])
+    dump = ("dump", "--states", "--arch", "v31", "--tap-layers", "0,1,2", "--target-model", target,
+            "--bridge", bridge, "--donor-engram", tables, "--out-dir", cache, "--special-base", SPECIAL)
+    assert run(*dump, "--corpus", source)["format"] == "EPCASEQ3"
+    raw = (cache / "val" / "sequences.bin").read_bytes()
+    assert raw[:8] == b"EPCASEQ3" and struct.unpack_from("<II", raw, 32) == (0, 1 | (2 << 16))
+    np.testing.assert_array_equal(np.frombuffer(raw, "<f4", offset=64+4*(2*n+1)).reshape(4,n,H),
+                                  [*doc["taps"], doc["final_h"]])
+    out = root / "v31.epca"
+    fit = ("train", "--cache", cache, "--exe", TRAINER, "--epochs", 1, "--bridge", bridge, "--out", out)
+    assert "architecture" in run(*fit, "--arch", "v21", reject=True)
+    assert "tap layers" in run(*fit, "--tap-layers", "0,1,3", reject=True)
+    report_file = root / "v31.json"
+    paths = out, tables / "donor.egm", bridge / "target_to_donor_lut.bin"
+    for cap in (0, .25):
+        result = run(*fit, "--arch", "v31", "--rho-cap", cap, "--think-open", 28, "--think-close", 29,
+                     "--margin-weight", .4, "--margin-target", .75)
+        assert result["format"] == "EPCAW031" and result["tensors"] == (28 if cap else 19)
+        run("calibrate", "--cache", cache, "--weights", out, "--exe", TRAINER, "--report", report_file,
+            "--out", root / "v31-calibrated.epca")
+        check_report(paths, net, doc, json.loads(report_file.read_text()))
+        prompt, generated = torch.tensor([ids[:6]]), torch.tensor([ids[6:-1]])
+        base = net(prompt)
+        cfg = dict(first_refresh=3, refresh_every=4, think_scale=.6, answer_scale=1.1)
+        with hook.attach(net, *paths, **cfg) as adapter:
+            daily = adapter(prompt)
+            assert not torch.equal(daily, base)
+            snap = adapter.snapshot()
+            chunk = adapter(generated, decode=True)
+            assert adapter.snapshot().ids == snap.ids
+            adapter.reset(prefix=snap)
+            serial = torch.cat([adapter(t, decode=True) for t in generated.split(1, 1)], 1)
+            torch.testing.assert_close(chunk, serial, atol=1e-5, rtol=3e-5)
+            if cap:
+                assert not adapter.memory.history[7][1] and adapter.memory.history[8][1]
+        with hook.attach_vllm(net, *paths, **cfg) as worker:
+            worker.feed(prompt)
+            actual = net.compute_logits(net.layers(net.embedding(prompt)))
+            torch.testing.assert_close(actual, daily)
+        assert all(not layer._forward_hooks for layer in net.layers)
+        if cap:
+            with hook.attach(net, *paths, rho_cap=0) as muted:
+                muted(prompt)
+                muted(generated, decode=True)
+                assert muted.memory.selector is None and len(muted.memory.keys) == 6
+    print("PASS v3.1 three-plane capture, training, both banks, phase refresh, hooks and cache validation")
+
+
 def pipeline(root, *, single=False):
     target, donor, head = files(root, single=single)
     model = ToyModel(head).eval()
@@ -365,6 +445,7 @@ def pipeline(root, *, single=False):
                               "--out", out, "--exe", TRAINER, reject=True)
     assert out.read_bytes() == previous and not list(root.rglob("*.part"))
     print("PASS failed training and invalid calibration preserve previous weights")
+    pipeline_v31(root, model, target, tables, bridge)
     # A partial re-dump must not mix fresh target weights with old states.
     cached = {file: file.read_bytes() for file in cache.rglob("*") if file.is_file()}
     safetensors(target / "model.safetensors", {"lm_head.weight": ("F32", head * 2)})

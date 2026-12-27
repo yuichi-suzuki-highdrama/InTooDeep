@@ -37,6 +37,15 @@ fn cli() -> Command {
         "./cuda/epca_train"
     });
     let cache = required("cache", "Sequence cache directory");
+    let arch = opt(
+        "arch",
+        "Adapter architecture (default v21 for dump, inferred for training)",
+    )
+    .value_parser(["v21", "v31"]);
+    let taps = opt(
+        "tap-layers",
+        "Three increasing layer indices for v31 (default 11,21,31)",
+    );
     let shards = opt("shards", "Donor projection partitions")
         .default_value("1")
         .value_parser(["1", "2", "4", "8"]);
@@ -64,7 +73,8 @@ fn cli() -> Command {
             .about("Capture contiguous frozen states or import an existing JSONL state dump")
             .arg(target).arg(required("donor-engram", "Directory produced by extract"))
             .arg(bridge.clone()).arg(required("corpus", "JSONL documents with train and val splits"))
-            .arg(switch("states", "Import input_ids, tap and final_h directly, without Python"))
+            .arg(switch("states", "Import input_ids, tap (v21) or taps (v31), and final_h without Python"))
+            .arg(arch.clone()).arg(taps.clone())
             .arg(number("tap-layer", "Zero-based read-only layer entry").default_value("13"))
             .arg(number("special-base", "First protected output ID (default 120000 or vocab size)"))
             .arg(path("python", "Python interpreter for Transformers capture").default_value("python"))
@@ -76,6 +86,12 @@ fn cli() -> Command {
         .subcommand(Command::new("train")
             .about("Fit the ridge bridge, factor W_V and train the adapter")
             .arg(exe.clone()).arg(cache.clone()).arg(bridge).arg(shards.clone())
+            .arg(arch).arg(taps)
+            .arg(opt("rho-cap","Maximum reasoning trust, 0 disables the bank").default_value("0"))
+            .arg(number("think-open","Opening marker ID").default_value("120029"))
+            .arg(number("think-close","Closing marker ID").default_value("120030"))
+            .arg(opt("margin-weight","v31 hard rival loss coefficient").default_value("0.5"))
+            .arg(opt("margin-target","v31 target margin gain").default_value("0.5"))
             .arg(number("epochs", "Training passes").default_value("24"))
             .arg(opt("lr", "AdamW learning rate").default_value("0.0003"))
             .arg(opt("kl-retain", "Base-hit KL coefficient").default_value("2.5"))
@@ -243,9 +259,7 @@ mod tests {
         let commands = |doc: &str| {
             let doc = doc.replace("\r\n", "\n");
             assert!(doc.starts_with("# InTooDeep (engram-graft)\n"));
-            assert!(
-                doc.contains("git clone https://github.com/yuichi-suzuki-highdrama/InTooDeep\n")
-            );
+            assert!(doc.contains("git clone \"$REPO_URL\" InTooDeep\n"));
             let mut result = Vec::new();
             for cmd in doc.replace("\\\n", " ").lines() {
                 if cmd.starts_with("./target/release/engram-graft ") {

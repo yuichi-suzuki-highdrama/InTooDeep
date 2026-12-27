@@ -310,6 +310,19 @@ fn matrix(path: &Path, t: &Tensor, scale: Option<&Tensor>) -> Result<(u32, u32)>
     Ok((r, c))
 }
 
+/// Keep target tap selection independent of the donor's two table sites.
+pub fn tap_layers(spec: &str) -> Result<[u32; 3]> {
+    let ids = spec
+        .split(',')
+        .map(str::parse::<u16>)
+        .collect::<Result<Vec<_>, _>>()?;
+    ensure!(
+        ids.len() == 3 && ids[0] < ids[1] && ids[1] < ids[2],
+        "expected three increasing tap layers"
+    );
+    Ok([ids[0].into(), ids[1].into(), ids[2].into()])
+}
+
 pub fn target_head(root: &Path, dest: &Path) -> Result<(u32, u32)> {
     let mut ckpt = Checkpoint::open(root)?;
     // A corrupt or ambiguous output head must not silently fall back to

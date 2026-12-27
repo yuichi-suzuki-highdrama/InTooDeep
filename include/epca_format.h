@@ -1,4 +1,4 @@
-// InTooDeep wire formats, version 1. All integers and IEEE floats are little
+// InTooDeep wire formats. All integers and IEEE floats are little
 // endian. No native pointers, compiler-specific bitfields or implicit strides.
 #ifndef EPCA_FORMAT_H
 #define EPCA_FORMAT_H
@@ -11,6 +11,8 @@
 #define EPCA_COMPLETE_UTF8 1u
 #define EPCA_BARRIER 2u
 #define EPCA_TENSOR_COUNT 17u
+#define EPCA_TENSORS_P 19u
+#define EPCA_TENSORS_PR 28u
 #define EPCA_PROMPT_BANK 1u
 
 // target_to_donor_lut.bin is a raw array, indexed by target token ID. Up to
@@ -51,6 +53,9 @@ typedef struct MatrixHeader {
     uint32_t dtype, rows, cols, block_rows, block_cols, reserved;
 } MatrixHeader;
 
+// EPCASEQ3 (version 3) uses the same 56-byte header. tap_layer is tap 0,
+// reserved holds tap 1 (low 16 bits) and tap 2 (high 16 bits). Three
+// consecutive raw tap planes precede the final plane in every document.
 // EPCASEQ1: SequenceHeader followed by documents to EOF. A document starts
 // with two uint32s (length L, prompt length P, zero P = full causal bank),
 // L uint32 IDs, L-1 float CE weights and two [L-1,hidden] F32 planes,
@@ -79,7 +84,10 @@ typedef struct EpcaManifest {
     float tau_margin, delta_margin, alpha, folded_scale, rms_eps;
     uint32_t tap_layer;
     uint64_t lut_tag, table_tag;
-    uint8_t reserved[16];
+    // EPCAW031 (version 31) only. Zero padding in EPCAW001.
+    uint16_t tap_1, tap_2;
+    float rho_cap;
+    uint32_t think_open, think_close;
 } EpcaManifest;
 
 typedef struct EpcaTensor {
@@ -90,8 +98,12 @@ typedef struct EpcaTensor {
 
 typedef struct EpcaHeader {
     EpcaManifest manifest;
-    EpcaTensor tensors[EPCA_TENSOR_COUNT];
-    uint8_t reserved[EPCA_HEADER_BYTES - 128 - EPCA_TENSOR_COUNT * 48];
+    // v3.1 renames U_K to U_K_tap_0, dist_bias to pos_bias_P and
+    // suffixes query, sink and gate names with _P. Append U_K_tap_1,
+    // U_K_tap_2 and optionally W_Q_R, gamma_Q_R, W_g_R, b_g_R,
+    // pos_bias_R, sink_key_R, sink_bias_R, W_rho, b_rho.
+    EpcaTensor tensors[EPCA_TENSORS_PR];
+    uint8_t reserved[EPCA_HEADER_BYTES - 128 - EPCA_TENSORS_PR * 48];
 } EpcaHeader;
 
 #if defined(__cplusplus)

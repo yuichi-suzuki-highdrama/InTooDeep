@@ -320,19 +320,31 @@ struct Projector {
 };
 
 inline void check_pair(const SequenceHeader &seq, const Tables &tab) {
-    require(!std::memcmp(seq.magic, "EPCASEQ1", 8) && seq.version == 1 && seq.vocab >= 2 &&
-                seq.vocab <= 1 << 24 && seq.hidden && seq.hidden <= 65536 && seq.special_base > 0 &&
-                seq.special_base <= seq.vocab && seq.target_base > 0 && seq.target_base <= seq.vocab &&
-                tab.h.donor_base == seq.donor_base && tab.lut.size() <= seq.vocab &&
-                seq.table_tag == tab.table_tag && seq.lut_tag == tab.lut_tag,
+    require(((!std::memcmp(seq.magic, "EPCASEQ1", 8) && seq.version == 1) ||
+             (!std::memcmp(seq.magic, "EPCASEQ3", 8) && seq.version == 3 &&
+              seq.tap_layer < (seq.reserved & 65535) && (seq.reserved & 65535) < (seq.reserved >> 16))) &&
+                seq.vocab >= 2 && seq.vocab <= 1 << 24 && seq.hidden && seq.hidden <= 65536 &&
+                seq.special_base > 0 && seq.special_base <= seq.vocab && seq.target_base > 0 &&
+                seq.target_base <= seq.vocab && tab.h.donor_base == seq.donor_base &&
+                tab.lut.size() <= seq.vocab && seq.table_tag == tab.table_tag && seq.lut_tag == tab.lut_tag,
             "cache / table / LUT mismatch");
 }
-inline EpcaManifest manifest(const SequenceHeader &seq, int e, int shards) {
+inline EpcaManifest manifest(const SequenceHeader &seq, int e, int shards, float cap = 0) {
     EpcaManifest m{};
     std::memcpy(m.magic, "EPCAW001", 8);
     m.version = 1;
     m.header_bytes = sizeof(EpcaHeader);
     m.tensor_count = EPCA_TENSOR_COUNT;
+    if (seq.version == 3) {
+        std::memcpy(m.magic, "EPCAW031", 8);
+        m.version = 31;
+        m.tensor_count = cap ? EPCA_TENSORS_PR : EPCA_TENSORS_P;
+        m.tap_1 = uint16_t(seq.reserved);
+        m.tap_2 = uint16_t(seq.reserved >> 16);
+        m.rho_cap = cap;
+        m.think_open = 120029;
+        m.think_close = 120030;
+    }
     m.hidden = seq.hidden;
     m.vocab = seq.vocab;
     m.site_dim = e;
@@ -361,8 +373,24 @@ inline rt::Profile profile(const EpcaManifest &m) {
 }
 inline uint64_t layout(EpcaHeader &header, rt::Weights &w, bool exporting) {
     auto &m = header.manifest;
-    require(!std::memcmp(m.magic, "EPCAW001", 8) && m.version == 1 && m.header_bytes == sizeof(header) &&
-                m.tensor_count == EPCA_TENSOR_COUNT && m.hidden > 0 && m.hidden <= 65536 && m.vocab > 1 &&
+    bool multi = m.version == 31;
+    bool full = m.tensor_count == EPCA_TENSORS_PR;
+    if (multi)
+        require(!std::memcmp(m.magic, "EPCAW031", 8) && m.flags == EPCA_PROMPT_BANK &&
+                    (full || m.tensor_count == EPCA_TENSORS_P) && m.tap_layer < m.tap_1 &&
+                    m.tap_1 < m.tap_2 && m.rho_cap >= 0 && m.rho_cap <= 1 && (full || !m.rho_cap) &&
+                    (!m.rho_cap ||
+                     (m.think_open != m.think_close && m.think_open < m.vocab && m.think_close < m.vocab)),
+                "invalid v3.1 manifest");
+    else
+        require(!std::memcmp(m.magic, "EPCAW001", 8) && m.version == 1 &&
+                    m.tensor_count == EPCA_TENSOR_COUNT,
+                "invalid v2.1 manifest");
+    if (exporting)
+        require(w.multi == multi && w.reasoning == full, "adapter architecture mismatch");
+    w.multi = multi;
+    w.reasoning = full;
+    require(m.header_bytes == sizeof(header) && m.hidden > 0 && m.hidden <= 65536 && m.vocab > 1 &&
                 m.vocab <= 1 << 24 && m.special_base > 0 && m.special_base <= m.vocab && m.site_dim > 0 &&
                 m.site_dim <= 24 * 4096 && m.site_dim % 768 == 0 && m.heads == A && m.width == B &&
                 m.value_hidden == K && m.buckets == Buckets && m.nonlocal_heads == Nonlocal &&
@@ -372,9 +400,10 @@ inline uint64_t layout(EpcaHeader &header, rt::Weights &w, bool exporting) {
             "invalid EPCA manifest");
     profile(m).validate();
     uint32_t h = m.hidden, e = m.site_dim;
-    uint32_t dims[EPCA_TENSOR_COUNT][2] = {{K, e}, {J, e}, {K, e}, {J, e},       {J, h}, {1, J},
-                                           {J, h}, {1, J}, {1, J}, {A, Buckets}, {A, B}, {1, A},
-                                           {K, J}, {J, K}, {A, h}, {1, A},       {h, J}};
+    uint32_t dims[EPCA_TENSORS_PR][2] = {{K, e}, {J, e}, {K, e},       {J, e}, {J, h}, {1, J}, {J, h},
+                                         {1, J}, {1, J}, {A, Buckets}, {A, B}, {1, A}, {K, J}, {J, K},
+                                         {A, h}, {1, A}, {h, J},       {J, h}, {J, h}, {J, h}, {1, J},
+                                         {A, h}, {1, A}, {A, Buckets}, {A, B}, {1, A}, {A, h}, {1, A}};
     uint64_t off = sizeof(header);
     int i = 0;
     for (auto [name, t] : w.tensors()) {
@@ -447,6 +476,13 @@ class Session {
     rt::Runtime bank;
     vector<int> ids, parents;
     Device<int> tree;
+    rt::ThinkSelector selector;
+    vector<Suffix> suffixes;
+    bool enabled() const { return weights.multi && meta.rho_cap && bank.profile.alpha; }
+    rt::Recall advance(rt::ThinkSelector &state, int slot, int dst) const {
+        return state.advance(ids[length() + slot], suffixes[slot], dst, tables.h.pad_id, meta,
+                             bank.profile.phases, !bank.decoding);
+    }
 
   public:
     Session(const fs::path &adapter, const fs::path &egm, const fs::path &lut, int capacity, int shards = 1,
@@ -462,19 +498,43 @@ class Session {
 
     const EpcaManifest &settings() const { return meta; }
     int length() const { return bank.committed; }
-    bool needs_tap() const { return bank.profile.alpha > 0 && !bank.frozen(); }
+    bool needs_tap() const {
+        return bank.profile.alpha > 0 && (!bank.frozen() || (enabled() && selector.thinking));
+    }
+    void prepare(const M &head) const {
+        require(unsigned(head.r) == meta.vocab && unsigned(head.c) == meta.hidden, "head shape");
+        bank.prepare(head);
+    }
     void begin() { begin(profile(meta)); }
     void begin(rt::Profile cfg) {
+        require(!weights.multi || cfg.prompt_bank, "v3.1 requires a fixed prompt");
+        selector = {};
         bank.begin(cfg);
         ids.clear();
         parents.clear();
         tree = {};
     }
     void enter_decode() { bank.enter_decode(); }
+    // Set before chunked prefill when logits are needed on earlier chunks.
+    void set_prompt_length(int n) {
+        require(!bank.decoding && n > 0 && n <= bank.capacity, "prompt length");
+        bank.prompt_end = n;
+    }
+    bool needs_tap(const vector<int> &tokens) const {
+        return needs_tap() ||
+               (enabled() && std::find(tokens.begin(), tokens.end(), int(meta.think_open)) != tokens.end());
+    }
+    int recall_size() const { return selector.published.count; }
     rt::Snapshot snapshot() const { return bank.snapshot(ids); }
     int restore(const rt::Snapshot &saved, const vector<int> &prompt) {
         int n = bank.restore(saved, prompt);
         ids.assign(prompt.begin(), prompt.begin() + n);
+        if (enabled() && n) {
+            auto rows = tables.select(ids.data(), 0, n);
+            for (int i = 0; i < n; ++i)
+                selector.advance(ids[i], rows.suffixes[i], i, tables.h.pad_id, meta, bank.profile.phases,
+                                 true);
+        }
         return n;
     }
 
@@ -488,17 +548,38 @@ class Session {
             require(unsigned(tokens[i]) < meta.vocab, "token outside vocabulary");
             require(branches.empty() || (branches[i] >= -1 && branches[i] < i), "invalid tree parent");
         }
-        require(!needs_tap() || (tap.r == n && unsigned(tap.c) == meta.hidden), "missing layer input");
+        bank.capture = needs_tap(tokens);
+        require(!bank.capture || (tap.r == n && unsigned(tap.c) == meta.hidden * (weights.multi ? 3 : 1)),
+                "missing layer input");
         ids.resize(start);
         ids.insert(ids.end(), tokens.begin(), tokens.end());
         parents = branches;
         tree = parents.empty() ? Device<int>{} : Device<int>(parents);
-        if (!needs_tap()) {
+        Rows rows;
+        if (enabled() || bank.capture)
+            rows = tables.select(ids.data(), start, n, 0, parents.empty() ? nullptr : parents.data());
+        if (enabled()) {
+            suffixes = rows.suffixes;
+            vector<rt::Recall> plan(n);
+            if (parents.empty()) {
+                auto state = selector.branch();
+                for (int i = 0; i < n; ++i)
+                    plan[i] = advance(state, i, start + i);
+            } else {
+                vector<rt::ThinkSelector> states;
+                states.reserve(n);
+                for (int i = 0; i < n; ++i) {
+                    states.push_back(parents[i] < 0 ? selector.branch() : states[parents[i]]);
+                    plan[i] = advance(states.back(), i, start + i);
+                }
+            }
+            bank.set_plan(plan);
+        }
+        if (!bank.capture) {
             // Avoid even faulting in a donor page during prompt-only decode.
             bank.stage(n, {}, {}, nullptr);
             return;
         }
-        auto rows = tables.select(ids.data(), start, n, 0, parents.empty() ? nullptr : parents.data());
         Device<Byte> live(rows.live);
         bank.stage(n, tap, projector.apply(tables, rows, bank.profile.shuffle), live.p);
     }
@@ -517,6 +598,9 @@ class Session {
             require(path[i] >= 0 && path[i] < bank.pending && parents[path[i]] == (i ? path[i - 1] : -1),
                     "accepted slots must follow a single branch");
         int start = length();
+        if (enabled())
+            for (int i = 0; i < accepted; ++i)
+                advance(selector, path.empty() ? i : path[i], start + i);
         bank.commit(accepted, path);
         for (int i = 0; i < int(path.size()); ++i)
             ids[start + i] = ids[start + path[i]];

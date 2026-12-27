@@ -512,6 +512,185 @@ void parity(const Fixture &fixture, const Tables &t) {
          << '\n';
 }
 
+void test_selector() {
+    rt::ThinkSelector state;
+    EpcaManifest m{};
+    m.rho_cap = .25f;
+    m.think_open = 80;
+    m.think_close = 81;
+    rt::Phases cfg;
+    cfg.first_refresh = 4;
+    cfg.refresh_every = 2;
+    auto push = [&](int token, int row, Suffix suffix) {
+        return state.advance(token, suffix, row, 2, m, cfg);
+    };
+    Suffix duplicate{{5, 6, 7, 8}, true}, fresh{{9, 7, 2, 2}, true};
+    state.seed(duplicate);
+    push(80, 0, {});
+    push(3, 1, duplicate);
+    push(4, 2, fresh);
+    push(5, 3, fresh);
+    require(!state.published.count, "early publication");
+    auto r = push(6, 4, {{11, 2, 2, 2}, true});
+    require(r.count == 1 && r.rows[0] == 2 && r.cap == .125f, "prompt or repeated gram admitted");
+    for (int i = 5; i <= 70; ++i) {
+        r = push(7, i, {{unsigned(i + 20), 5, 6, 7}, true});
+        require(r.rows[0] == (i == 5 ? 2 : i - (i % 2)), "periodic publication");
+    }
+    require(r.count == 64 && find(r.rows, r.rows + 64, 2) == r.rows + 64, "specificity or capacity");
+    push(8, 71, {{99, 5, 6, 7}, true});
+    r = push(81, 72, {});
+    require(r.rows[0] == 71 && r.cap == .25f && !state.thinking, "final publication");
+    cout << "PASS v3.1 deduplication, specificity, recency and phase caps" << endl;
+}
+
+void test_v31(const Fixture &fixture, const Tables &t) {
+    constexpr int prompt = 6, n = 202;
+    Basis basis;
+    basis.P = normal(H, J, .12f);
+    for (int site = 0; site < 2; ++site) {
+        basis.F[site] = normal(K, E, .025f);
+        basis.G[site] = normal(K / 2, E, .03f);
+    }
+    Model model(false, basis.P, true, true);
+    model.bias.x = normal(A, Buckets, .4f);
+    model.R->bias.x = normal(A, Buckets, .3f);
+    auto w = export_weights(model, basis);
+    SequenceHeader seq{};
+    seq.version = 3;
+    seq.hidden = H;
+    seq.vocab = V;
+    seq.special_base = Special;
+    seq.tap_layer = 11;
+    seq.reserved = 21 | (31 << 16);
+    seq.target_base = 140;
+    seq.donor_base = t.h.donor_base;
+    seq.lut_tag = t.lut_tag;
+    seq.table_tag = t.table_tag;
+    auto m = manifest(seq, E, 1, .25f);
+    m.think_open = Special;
+    m.think_close = Special + 1;
+    auto file = fixture.dir / "model.epca";
+    save(file, m, w);
+    M head = normal(V, H, .04f), mix = normal(n, J, .8f);
+    auto folded = mm(mix, mm(head, w.out), false, true).cpu();
+    close_enough(folded, mm(mm(mix, w.out, false, true), head, false, true).cpu(), "W_corr");
+    cout << "PASS v3.1 W_corr max_abs=" << worst << endl;
+
+    vector<int> ids(n);
+    for (int i = 0; i < n; ++i)
+        ids[i] = 1 + int(rng() % 130);
+    ids[prompt - 1] = m.think_open;
+    ids[n - 2] = m.think_close;
+    auto hidden = normal(n, H, .5f), raw = normal(3 * n, H, .7f);
+    auto original = raw.cpu();
+    auto taps = [&](int start, int len) {
+        M out(len, 3 * H);
+        for (int k = 0; k < 3; ++k)
+            CU(cudaMemcpyAsync(out.p + k * len * H, raw.p + (k * n + start) * H, len * H * 4,
+                               cudaMemcpyDeviceToDevice));
+        return out;
+    };
+    vector<float> z(n * V, -0.f);
+    z[0] = 8;
+    z[V + Special] = 1;
+    z[(prompt + 10) * V] = 5;
+    auto run = [&](bool serial, bool reasoning) {
+        Session session(file, fixture.dir / "donor.egm", fixture.dir / "lut.bin", n);
+        session.prepare(head);
+        vector<float> result;
+        auto step = [&](int start, int len, bool tree, bool rollback = false) {
+            vector<int> parents;
+            if (tree) {
+                parents.resize(len);
+                iota(parents.begin(), parents.end(), -1);
+            }
+            vector<int> tokens(ids.begin() + start, ids.begin() + start + len);
+            auto entry = session.needs_tap() ? taps(start, len) : M{};
+            session.stage(tokens, entry, parents);
+            vector<float> before(z.begin() + start * V, z.begin() + (start + len) * V);
+            M logits(len, V, before);
+            session.apply(logits, hidden.view(len, H, start * H), head);
+            auto after = logits.cpu();
+            for (int i = 0; i < len * V; ++i)
+                if (i % V >= Special || before[(i / V) * V] > 3 || start + i / V == 1)
+                    require(bit_cast<uint32_t>(before[i]) == bit_cast<uint32_t>(after[i]),
+                            "v31 abstention");
+            if (rollback) {
+                session.commit(0);
+                return;
+            }
+            result.insert(result.end(), after.begin(), after.end());
+            vector<int> path;
+            if (tree) {
+                path.resize(len);
+                iota(path.begin(), path.end(), 0);
+            }
+            session.commit(len, path);
+        };
+        step(0, prompt, false);
+        session.enter_decode();
+        require(session.needs_tap() == reasoning, "reasoning capture flag");
+        if (serial) {
+            for (int i = prompt; i < n; ++i) {
+                step(i, 1, false);
+                if (reasoning && i == prompt + 62)
+                    require(!session.recall_size(), "early refresh");
+                if (reasoning && i == prompt + 63)
+                    require(session.recall_size() > 0, "missing refresh");
+            }
+        } else {
+            step(prompt, 66, true, true);
+            require(!session.recall_size() && session.length() == prompt, "rollback leaked reasoning");
+            if (reasoning) {
+                // A sibling closes reasoning right before publication. The
+                // accepted chain must see neither its phase nor its K/V.
+                step(prompt, 63, false);
+                int at = prompt + 63;
+                session.stage({int(m.think_close), ids[at], ids[at + 1]}, taps(at - 1, 3), {-1, -1, 1});
+                M branch_logits = constant(3, V, 0);
+                session.apply(branch_logits, hidden.view(3, H, (at - 1) * H), head);
+                auto chain = branch_logits.view(2, V, V).cpu();
+                result.insert(result.end(), chain.begin(), chain.end());
+                session.commit(2, {1, 2});
+                require(session.needs_tap() && session.recall_size() > 0, "sibling phase leak");
+                step(prompt + 65, 5, true);
+            } else
+                step(prompt, 70, true);
+            step(prompt + 70, n - prompt - 70, false);
+        }
+        require(!session.needs_tap() && bool(session.recall_size()) == reasoning, "final refresh");
+        return result;
+    };
+    auto serial = run(true, true);
+    close_enough(serial, run(false, true), "v31 speculative refresh");
+    // Compare the exact training path against serial inference, including R.
+    vector<float> ce(n, 1);
+    ids.push_back(1);
+    auto x = hidden.cpu();
+    Doc doc{n, prompt, ids.data(), ce.data(), original.data(), x.data(), H};
+    Features features;
+    features.init(doc, basis, t, Projector(basis.F, basis.G, 1), head, Special, m);
+    auto b = features.batch(doc, Special);
+    auto pred = mm(model.forward(b, b.real).delta, head, false, true).cpu();
+    auto expected = z;
+    for (int i = 2; i < n; ++i)
+        if (!z[i * V])
+            for (int j = 0; j < Special; ++j)
+                expected[i * V + j] += pred[i * V + j] * features.plan[i].scale;
+    close_enough(serial, expected, "v31 training parity");
+    require(raw.cpu() == original, "tap mutated");
+    m.rho_cap = 0;
+    save(file, m, w);
+    auto muted = run(false, false);
+    w.reasoning = false;
+    m.tensor_count = EPCA_TENSORS_P;
+    save(file, m, w);
+    require(muted == run(false, false) && muted != serial, "muted R must match absent R");
+    cout << "PASS v3.1 gates, trainer, serial/tree/chunk refresh, rollback, muted bank max_abs=" << worst
+         << endl;
+}
+
 void test_sink() {
     constexpr int n = 70;
     M k = constant(n, J, 0), v = constant(n, J, 1), q = constant(n, J, 0), zero = constant(1, n * J, 0);
@@ -570,6 +749,8 @@ int main() try {
     Tables tables(fixture.dir / "donor.egm", fixture.dir / "lut.bin");
     test_hash(tables);
     parity(fixture, tables);
+    test_selector();
+    test_v31(fixture, tables);
     CU(cudaDeviceSynchronize());
     BL(cusolverDnDestroy(fit::solver));
     std::cout << "PASS all CUDA tests\n";

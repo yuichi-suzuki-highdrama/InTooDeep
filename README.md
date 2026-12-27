@@ -8,6 +8,20 @@ The reference pair is **DeepSeek V4.1 Flash** as donor (about 196.6 billion froz
 
 [Build and test](#build-and-test) · [Prepare and train](#prepare-and-train) · [Attach the adapter](#attach-the-adapter) · [Run a three-arm evaluation](#run-a-three-arm-evaluation) · [Reference results](#reference-results)
 
+## From EPCA v2.1 to v3.1
+
+The default **v2.1** adapter reads one layer input (L13). **v3.1** reads three (L11/21/31 on Hy4.1 Flash). Each tap is normalized to unit RMS per token and projected separately. Only the bank keys use those projections. The prompt query and head gates use just the final normalized state, `final_h`, in one hop. This keeps changes in intermediate activations during free `<think>` generation out of the query.
+
+For prompt bank `B_P`, the key is the head-wise RMS normalization of the three projected taps plus both donor key projections and `b_K`, scaled by `gamma_K`. Each head learns a bias for the distance from the **prompt end**, `max(0, prompt_len - 1 - q)`. The eight buckets start at 0, 1, 2, 4, 8, 16, 32 and 64. Causality still depends on `t - q`. Four heads require a gap of two tokens and four allow the current token. All have a learned zero-value sink.
+
+At attachment, v3.1 folds the frozen output head into `W_corr = W_LM × W_out` of shape `[vocab, 512]`. The correction is `g_t × W_corr × mix_t`. A CUDA 12.4+ conditional graph skips this projection on closed single-token steps. The base model still computes its own logits.
+
+### Optional reasoning bank
+
+With positive `rho_cap`, `B_R` stores up to 64 distinct canonical donor suffixes from committed reasoning tokens. It excludes prompt duplicates and favors 4-grams over 3-grams over 2-grams while protecting recent entries. The first refresh comes after 64 reasoning tokens, then every 128 and at `</think>`. Rejected branches leave no entries. Each head adds its separate read with trust `cap × sigmoid(W_rho x + b_rho)`. An empty bank adds zero. At `rho_cap=0` the selector and reasoning read are disabled.
+
+The phase settings are `think_scale=0.75`, `answer_scale=1`, `think_tau` (defaults to the usual threshold) and `think_rho_cap` (half the answer cap by default). Set these and `first_refresh` / `refresh_every` on the CUDA profile's `phases` or as Python attachment arguments.
+
 ## Why read memory at the output?
 
 Consider a question that names a river. The useful sequence of subwords appears in the prompt at position $q$. When the model writes the answer at position $t$, the most recent tokens may just close a `<think>` block. A local dictionary lookup at $t$ misses the name.
@@ -76,7 +90,7 @@ Closed rows skip the attention read and keep the original logits bit for bit. Co
 | --- | --- | --- |
 | Target canonical Engram base | **92,620** | Maximum canonical ID plus one. Hy4.1 has 120,818 raw tokens and about 63.5B native memory parameters at layers 1, 11, 21 and 31. The native hash uses the canonical base. |
 | Donor canonical Engram base | **99,092** | DeepSeek V4.1 Flash 1214, layers 1 and 14, 48 prime heads across orders 2/3/4, E4M3FN tables with one UE8M0 scale per 32 values and pretrained $W_V$. |
-| Context tap | Layer **13** entry | FP32 `mean4` over four iHC streams on a separate buffer. A single stream can also be read. The reference run had 214/214 bit-identical checks at `alpha=0`. |
+| Layer inputs | L13 (v2.1) or L11/21/31 (v3.1) | Zero-based, read-only. FP32 `mean4` over four iHC streams or a single stream. |
 | Geometry | 8 heads × 64, $J=512$, value MLP $K=256$ | Four nonlocal heads require $t-q\ge2$. Four allow $t-q\ge0$. Eight log-distance buckets start at 0, 1, 2, 4, 8, 16, 32 and 64. Each head has a null sink. |
 | `tau_margin` | **2.40** | At $M_t\ge2.40$ the correction is exactly `0.0`. A winning special token also closes the gate. |
 | `delta_margin` | **1.00** | Full strength at $M_t\le1.40$ with a linear ramp to zero. The reference special cutoff is 120,000. |
@@ -99,7 +113,8 @@ The reference serving system reused **1,564 of 1,567** prompt tokens across dail
 Use a 64-bit little-endian host, Rust 1.88 or newer with Cargo, and a C/C++ compiler. Rust tests, extraction, bridging and the HTTP client work without CUDA or Python. For training and CUDA tests, use a CUDA GPU and a compatible CUDA 12.4+ toolkit with `nvcc`, cuBLAS and cuSOLVER. The test suites generate their own small inputs.
 
 ```bash
-git clone https://github.com/yuichi-suzuki-highdrama/InTooDeep
+# Set REPO_URL to this repository's clone URL.
+git clone "$REPO_URL" InTooDeep
 cd InTooDeep
 cargo test
 cargo build --release
@@ -190,6 +205,14 @@ The commands below use Bash. On Windows, use the corresponding `.exe` paths and 
 
 Both `train` and `calibrate` accept `--shards 1` (default), `2`, `4` or `8`. These are partitions of the donor projection columns. The CUDA code cycles partitions across visible GPUs, sums partial projections on the primary device using host staging and leaves the full head and optimizer on that device. A single GPU can exercise every partition count. The whole target must still fit the chosen capture device map, and the primary GPU needs space for the head and training workspace.
 
+### Training v3.1
+
+Keep the extraction and bridge steps. Use a separate cache and output file for v3.1. Append `--arch v31 --tap-layers 11,21,31` to the `dump` command above. For `--states`, replace `tap` with `taps`, an array of three raw matrices in layer order. Keep `final_h` unchanged. Training infers the architecture and validates explicit overrides.
+
+Add `--arch v31 --margin-weight 0.5 --margin-target 0.5` to `train`. For the strongest non-gold base rival, the hinge penalizes a gold-minus-rival margin gain below the target. A second penalty compares the real and shuffled margins. Shuffled residual energy and base-correct KL retention remain active.
+
+For two-phase training, add `--rho-cap 0.25 --think-open 120029 --think-close 120030`, adjusting the marker IDs to the tokenizer. Set `prompt_len` to the actual prompt boundary and include labeled reasoning and answer tokens. The default cap is zero. Run `calibrate` with the matching cache and weights.
+
 ### Files and interoperability
 
 [`include/epca_format.h`](include/epca_format.h) defines the little-endian, versioned C and C++ layout.
@@ -200,12 +223,14 @@ Both `train` and `calibrate` accept `--shards 1` (default), `2`, `4` or `8`. The
 | `donor_engram/{lm_head,wkv0,wkv1,q0,q1,k0,k1}.bin` | `EPCAMAT1` frozen matrices for initialization |
 | `bridge/target_to_donor_lut.bin` or `bridge/hy41_to_ds1214_lut.bin` | Raw 16-byte `SubwordEntry` array, four packed 24-bit IDs per entry |
 | `bridge/anchors.bin` | `EPCAANC1` raw target/donor pairs. The trainer also reads `HY41ANC1`. |
-| `seq_cache/` | `target_head.bin`, `cache.json` and `EPCASEQ1` documents in `sequences.bin` and `val/sequences.bin` |
-| `*.epca` | `EPCAW001`, a 4 KiB manifest with dimensions, profiles, pairing tags and 17 tensor descriptors, then row-major FP32 tensors |
+| `seq_cache/` | `target_head.bin`, `cache.json` and `sequences.bin` for each split. `EPCASEQ1` has one tap plane, `EPCASEQ3` has three. The final state follows. |
+| `*.epca` | 4 KiB header then row-major FP32 tensors. `EPCAW001` has 17 tensors, `EPCAW031` has 19 or 28 with reasoning. |
 
 Keep the matching donor table, LUT and adapter together. The tags cover the LUT and table header. They help detect mismatched layouts and do not verify the full model payload.
 
 ## Attach the adapter
+
+Both Python entry points detect the version. For custom v3.1 layouts pass three modules in `tap_module`. In CUDA call `session.prepare(lm_head)` at startup or let the first `apply` fold it. Pass three consecutive `[n,H]` tap planes as one `M(n,3*H)` buffer in layer order. Check `session.needs_tap(tokens)` before decode chunks that may open a reasoning block. For logits on early prefill chunks supply the full prompt length with `session.set_prompt_length(n)` or `adapter.reset(prompt_len=n)`.
 
 ### CUDA
 
@@ -242,7 +267,7 @@ with attach(model.eval(), *paths, alpha=1.0, shuffle=False,
     boosted = adapter.generate(input_ids, max_new_tokens=64, do_sample=False)
 ```
 
-One read-only layer forward hook copies its input. One pre-head hook prepares the bank. A reversible wrapper reads the original logits and fuses the correction before sampling. Omit the profile arguments to use the manifest defaults. `adapter.generate` starts a new, single-sequence cached Transformers generation. For a custom PyTorch loop, call `adapter(input_ids, use_cache=True)` for prefill and `adapter(new_ids, decode=True, past_key_values=kv, use_cache=True)` for each incremental step. Reset between requests.
+A read-only hook copies the input to each selected layer. One pre-head hook prepares the bank. A reversible wrapper reads the original logits and fuses the correction before sampling. Omit the profile arguments to use the manifest defaults. `adapter.generate` starts a new, single-sequence cached Transformers generation. For a custom PyTorch loop, call `adapter(input_ids, use_cache=True)` for prefill and `adapter(new_ids, decode=True, past_key_values=kv, use_cache=True)` for each incremental step. Reset between requests.
 
 For **eager vLLM**, integrate inside the worker that owns the model. Some workers call `compute_logits` directly. `attach_vllm` wraps that boundary and takes the same paths. In the worker’s forward loop, the sequence of calls is as follows.
 
@@ -289,6 +314,34 @@ In a second terminal, run the same cases first with the donor disabled, then wit
 
 ## Reference results
 
+### Unseen documents
+
+Reported offline teacher-forced prediction across **1,241 held-out documents** (**51,549 tokens** total, including **6,988** `entity_start_nonlocal` positions and **19,063** `factual_or_entity` positions):
+
+| Subset | Base Top-1 | Shuffled Top-1 | EPCA v2.1 | EPCA v3 (2-hop) | EPCA v3.1 | EPCA v3.1 vs Base (wins / losses, two-sided sign test) |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| `entity_start_nonlocal` (6,988 tokens) | 36.76% | 37.21% | 40.35% | 44.96% | **48.18%** | **879W / 81L** (+798 net, `p = 4.43e-170`; vs Shuffled: 844W / 77L, `p = 5.76e-164`) |
+| `factual_or_entity` (19,063 tokens) | 53.06% | 53.51% | — | — | **60.35%** | **1,563W / 172L** (+1,391 net, `p = 1.22e-280`; doc NLL 1,069W / 19L) |
+| All tokens (51,549 tokens) | 46.03% | 46.16% | — | — | **48.63%** | **1,605W / 267L** (+1,338 net, `p = 2.31e-232`; doc NLL 1,158W / 83L) |
+
+Because held-out documents contain no `<think>` reasoning trace (`B_R` is empty during offline scoring), this table isolates the prompt-bank (`B_P`) asymmetric multi-tap reader (`L11/21/31` keys + 1-hop `final_h` query + prompt-relative position bias + LUT-aligned contrastive margin training).
+
+### Live generation and ablations (EPCA v3.1)
+
+End-to-end generation with `EPCA v3.1` (`tap_layers=[11,21,31]`, `tau_margin=2.40`, `delta_margin=1.00`, `rho_cap=0.25`, `think_rho_cap=0.125`, `first_refresh=64`, `refresh_every=128`, pre-folded `W_corr` and CUDA device conditional gate):
+
+| Benchmark | Profile / Mode | Base | Shuffled (`v3.1`) | `v3.1` (`B_P` only, `B_R` muted) | **`EPCA v3.1` (`B_P + B_R`, `think_scale=1.0`)** | Notes |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| PopQA + SimpleQA + MMLU-ProX-JA (36 items) | Daily (`alpha=1.0`, Thinking `high`, `T=0`) | 55.6% (20/36) | — | 55.6% (20/36) | **61.1% (22/36, +2W / 0L)** | Zero regressions at daily strength; SimpleQA **58.3%**, MMLU-ProX-JA **83.3%** (+8.3 pt each) |
+| Long-tail factual + technical (`novel45`, 45 items / 30 factual) | Boost (`alpha=3.333`, Thinking `high`, `T=0`) | 33.3% (15/45)<br>Factual 46.7% | 31.1% (14/45)<br>Factual 46.7% | 31.1% (14/45)<br>Factual 46.7% | **37.8% (17/45) – 40.0% (18/45)**<br>**Factual 56.7% (+10.0 pt)** | 17/45 clean completed hits at `think_scale=1.0` (18/45 at `think_scale=0.75` / `0.0`; `v2.1` had 15/45 completed hits) |
+| Blind factual holdout (97 items) | Daily (`alpha=1.0`, Direct, `T=0.9`) | 96.9% (94/97) | 96.9% (94/97) | — | **97.9% (95/97)** | 101.5 tok/s (+4.1% over `v2.1`) |
+| Character layout & arithmetic (`dress27`, 16 items) | Daily (`alpha=1.0`, Thinking `high`, `T=0.9`) | 100% (16/16) | — | 100% (16/16) | **100% (16/16)** | Zero regressions (`tau_margin=3.25` dropped to 15/16, confirming `2.40`) |
+| Fixed-length decode throughput (384 tok × 4 tasks) | `T=0` | 92.54 tok/s | — | — | **93.25 tok/s (daily) / 93.02 tok/s (boost)** | Zero throughput penalty; 64K prefix replay reused 65,496 / 65,499 tokens (66.3 ms TTFT) |
+
+Ablating `think_scale=0` (post-`</think>` answer-only intervention) left the 36-item reasoning suite at 21/36 (SimpleQA 50.0%), confirming that upstream lookup *inside* `<think>` is required before the model commits to an incorrect candidate with high logit margin ($M_t \gg 2.40$). Conversely, muting `B_R` while keeping `B_P` dropped daily `think36` from 22/36 to 20/36 and `novel45` from 17–18/45 to 14/45, confirming that periodic committed-prefix `B_R` refresh contributes alongside asymmetric multi-tap `B_P`.
+
+### Earlier v2.1 evaluations
+
 These are **reported results from the original EPCA v2.1 experiments** with the reference pair. They provide context for the design. The bundled miniature tests verify implementation behavior and the included example questions do not reproduce these scores. Accuracy is specific to the evaluated subsets.
 
 | Benchmark | Mode | Before · Base | Shuffled table | After · EPCA v2.1 | Observed change |
@@ -296,9 +349,9 @@ These are **reported results from the original EPCA v2.1 experiments** with the 
 | OpenAI SimpleQA | Thinking on | 50.0% | 50.0% (±0.0 pt) | **58.3% (+8.3 pt)** | More exact dates and names |
 | PopQA + SimpleQA + MMLU-ProX-JA | Thinking on | 58.3% | 55.6% (−2.8 pt) | **61.1%** | +2.8 pt over base, +5.6 pt over shuffled |
 | Long-tail art, film and geography (`novel45_think`) | Thinking on | 46.7% | 46.7% (±0.0 pt) | **53.3% (+6.7 pt)** | Examples include *Guareña River* and *Landscape with Invisible Hand* |
-| GPQA-style + MATH-500, 82 items | Thinking on | 100.0% (82/82) | 98.8% (81/82) | **100.0% (82/82)** | Both base and real memory retained all 82 hits |
+| GPQA-style + MATH-500, 82 items | Thinking on | 100% (82/82) | 98.8% (81/82) | **100% (82/82)** | Both base and real memory retained all 82 hits |
 | Stratified GPQA, MMLU-Pro and coding, 60 items | Thinking on | 98.3% (1 truncation) | 96.7% | **98.3% (0 truncations)** | GPQA thinking tokens −6.5%, MMLU-Pro latency −9.0%, coding 10/10 |
-| Blind factual holdout, 34 items | Instant / thinking on | 97.1% / 595 tokens | 97.1% / — | **100.0% (34/34) / 554 tokens** | Median thinking length −6.9% |
+| Blind factual holdout, 34 items | Instant / thinking on | 97.1% / 595 tokens | 97.1% / — | **100% (34/34) / 554 tokens** | Median thinking length −6.9% |
 | Long-tail parametric probe (`novel90`) | Direct | 25.6% (23/90) | 23.3% (21/90) | **30.0% (27/90)** | +4.4 pt over base, +6.7 pt over shuffled |
 
 **Throughput.** The original inference engine skipped about 72–78% of candidate rows on real workloads and retained roughly **98–100%** of native decode throughput. The report records 240+ tokens/s for structured output and 106–134 tokens/s during sustained thinking with speculative verification and prefix reuse. Speed varies with hardware, cache residency, the target model and the serving engine. The Python hook prioritizes readability and parity.

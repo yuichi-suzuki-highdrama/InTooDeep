@@ -13,8 +13,8 @@ if not defined ARCH set "ARCH=native"
 set "FLAGS=-O3 -std=c++20 --expt-relaxed-constexpr -arch=%ARCH% -Xcompiler=/utf-8"
 nvcc %FLAGS% epca_train.cu -o epca_train.exe -lcublas -lcusolver || goto fail
 nvcc %FLAGS% test_epca.cu -o test_epca.exe -lcublas -lcusolver || goto fail
-epca_train.exe --grad-check || goto fail
-test_epca.exe || goto fail
+.\epca_train.exe --grad-check || goto fail
+.\test_epca.exe || goto fail
 popd
 exit /b 0
 :nohost

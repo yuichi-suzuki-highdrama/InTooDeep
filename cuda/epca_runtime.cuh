@@ -12,6 +12,7 @@
 #include <climits>
 #include <cstring>
 #include <memory>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -192,10 +193,103 @@ template <class T> static __global__ void mean4(const T *src, float *out, int hi
                                       float(src[i + 3 * hidden]));
 }
 
+constexpr int MaxThinkBank = 64;
+struct Phases {
+    int first_refresh = 64, refresh_every = 128;
+    float think_scale = .75f, answer_scale = 1, think_tau = 0, think_rho_cap = -1;
+};
+struct Recall {
+    int count = 0, rows[MaxThinkBank]{};
+    float cap = 0, scale = 1, tau = 0;
+};
+
+// Rows are absolute K/V positions, newest first. A speculative branch
+// works on a private copy. Only the accepted path advances persistent state.
+struct ThinkSelector {
+    using Gram = std::array<uint32_t, 4>;
+    // A staged branch borrows the committed set. Only new suffixes need
+    // to be copied when forking a speculative path.
+    std::set<Gram> seen;
+    const std::set<Gram> *prefix = nullptr;
+    struct Entry {
+        int row, order;
+        uint32_t peak;
+    };
+    std::vector<Entry> pending;
+    Recall published;
+    bool thinking = false;
+    int committed = 0;
+
+    ThinkSelector branch() const {
+        ThinkSelector state;
+        state.prefix = &seen;
+        state.pending = pending;
+        state.published = published;
+        state.thinking = thinking;
+        state.committed = committed;
+        return state;
+    }
+    void seed(Suffix s) {
+        if (s.keep)
+            seen.insert({s.id[0], s.id[1], s.id[2], s.id[3]});
+    }
+    void publish() {
+        published.count = int(pending.size());
+        for (int i = 0; i < published.count; ++i)
+            published.rows[i] = pending[i].row;
+    }
+    Recall advance(int id, Suffix s, int row, uint32_t pad, const EpcaManifest &m, const Phases &cfg,
+                   bool prompt = false) {
+        if (prompt)
+            seed(s);
+        if (unsigned(id) == m.think_open) {
+            thinking = true;
+            committed = 0;
+        } else if (thinking && unsigned(id) == m.think_close) {
+            publish();
+            thinking = false;
+        } else if (!prompt && thinking) {
+            Gram g{s.id[0], s.id[1], s.id[2], s.id[3]};
+            int order = int(std::find(g.begin(), g.end(), pad) - g.begin());
+            if (s.keep && order >= 2 && (!prefix || !prefix->contains(g)) && seen.insert(g).second) {
+                // Preserve the newest 24. Evict the oldest least-specific
+                // entry from the rest, breaking equal orders by donor ID.
+                pending.insert(pending.begin(),
+                               {row, order, *std::max_element(g.begin(), g.begin() + order)});
+                if (pending.size() > MaxThinkBank) {
+                    auto victim = pending.end() - 1;
+                    for (auto it = pending.begin() + 24; it != pending.end(); ++it)
+                        if (std::pair{it->order, it->peak} < std::pair{victim->order, victim->peak})
+                            victim = it;
+                    pending.erase(victim);
+                }
+            }
+            int elapsed = ++committed - cfg.first_refresh;
+            if (cfg.first_refresh &&
+                (elapsed == 0 || (elapsed > 0 && cfg.refresh_every && elapsed % cfg.refresh_every == 0)))
+                publish();
+        }
+        Recall r = published;
+        r.scale = thinking ? cfg.think_scale : cfg.answer_scale;
+        r.tau = thinking ? cfg.think_tau : 0;
+        r.cap = thinking
+                    ? (cfg.think_rho_cap < 0 ? .5f * m.rho_cap : std::min(cfg.think_rho_cap, m.rho_cap))
+                    : m.rho_cap;
+        return r;
+    }
+};
+
 struct Profile {
     float alpha = Daily, tau_margin = 2.40f, delta_margin = 1.f;
     bool shuffle = false, prompt_bank = true;
+    Phases phases{};
     void validate() const {
+        auto p = phases;
+        require(p.first_refresh >= 0 && p.refresh_every >= 0 &&
+                    std::isfinite(p.think_scale + p.answer_scale + p.think_tau) && p.think_scale >= 0 &&
+                    p.answer_scale >= 0 && p.think_tau >= 0 &&
+                    (p.think_rho_cap == -1 || (p.think_rho_cap >= 0 && p.think_rho_cap <= 1)),
+                "invalid reasoning settings");
         require(std::isfinite(alpha) && alpha >= 0 && std::isfinite(tau_margin) && tau_margin > 0 &&
                     std::isfinite(delta_margin) && delta_margin > 0,
                 "invalid gate settings");
@@ -252,7 +346,7 @@ static __global__ void top2(const float *logits, int vocab, Top2 *picks) {
 }
 
 static __global__ void reduce_gate(const Top2 *picks, int n, int shards, int special, Profile profile,
-                                   float *gate, int *active) {
+                                   float *gate, int *active, const Recall *plan = nullptr) {
     EACH(t, n) {
         Pick none{-CUDART_INF_F, INT_MAX};
         Top2 p{none, none};
@@ -261,13 +355,19 @@ static __global__ void reduce_gate(const Top2 *picks, int n, int shards, int spe
             p.add(x.first);
             p.add(x.second);
         }
-        gate[t] = margin_gate(p.first.value - p.second.value, p.first.id, special, profile);
+        auto cfg = profile;
+        if (plan) {
+            cfg.alpha *= plan[t].scale;
+            if (plan[t].tau)
+                cfg.tau_margin = plan[t].tau;
+        }
+        gate[t] = margin_gate(p.first.value - p.second.value, p.first.id, special, cfg);
         if (gate[t])
             atomicAdd(active, 1);
     }
 }
 
-inline int open(const M &z, int shards, int special, Profile cfg, M gate) {
+inline int open(const M &z, int shards, int special, Profile cfg, M gate, const Recall *plan = nullptr) {
     cfg.validate();
     require(valid_shards(shards) && z.c > 1 && special > 0 && special <= z.c && gate.size() == z.r,
             "invalid gate shape");
@@ -275,7 +375,7 @@ inline int open(const M &z, int shards, int special, Profile cfg, M gate) {
     Device<int> active(1);
     CU(cudaMemsetAsync(active.p, 0, sizeof(int)));
     top2<<<dim3(z.r, shards), 256>>>(z.p, z.c, picks.p);
-    reduce_gate<<<blocks(z.r), 256>>>(picks.p, z.r, shards, special, cfg, gate.p, active.p);
+    reduce_gate<<<blocks(z.r), 256>>>(picks.p, z.r, shards, special, cfg, gate.p, active.p, plan);
     return active.cpu()[0];
 }
 
@@ -289,26 +389,54 @@ static __global__ void add_logits(float *base, const float *delta, const float *
 
 struct Weights {
     M f[2], wk[2], uk, bk, wq, gq, gk, bias, sink, sb, v1, v2, wg, bg, out;
-    std::array<std::pair<const char *, M *>, EPCA_TENSOR_COUNT> tensors() {
-        return {{{"F0", &f[0]},
-                 {"W_K0", &wk[0]},
-                 {"F1", &f[1]},
-                 {"W_K1", &wk[1]},
-                 {"U_K", &uk},
-                 {"b_K", &bk},
-                 {"W_Q", &wq},
-                 {"gamma_Q", &gq},
-                 {"gamma_K", &gk},
-                 {"dist_bias", &bias},
-                 {"sink_key", &sink},
-                 {"sink_bias", &sb},
-                 {"W_V1", &v1},
-                 {"W_V2", &v2},
-                 {"W_g", &wg},
-                 {"b_g", &bg},
-                 {"W_out", &out}}};
+    bool multi = false, reasoning = false;
+    M uk1, uk2, qr, gqr, gr, bgr, br, sr, sbr, rho, brho;
+    std::vector<std::pair<const char *, M *>> tensors() {
+        std::vector<std::pair<const char *, M *>> items{
+            {"F0", &f[0]},    {"W_K0", &wk[0]},     {"F1", &f[1]},       {"W_K1", &wk[1]},
+            {"U_K", &uk},     {"b_K", &bk},         {"W_Q", &wq},        {"gamma_Q", &gq},
+            {"gamma_K", &gk}, {"dist_bias", &bias}, {"sink_key", &sink}, {"sink_bias", &sb},
+            {"W_V1", &v1},    {"W_V2", &v2},        {"W_g", &wg},        {"b_g", &bg},
+            {"W_out", &out}};
+        if (multi) {
+            items[4].first = "U_K_tap_0";
+            items[6].first = "W_Q_P";
+            items[7].first = "gamma_Q_P";
+            items[9].first = "pos_bias_P";
+            items[10].first = "sink_key_P";
+            items[11].first = "sink_bias_P";
+            items[14].first = "W_g_P";
+            items[15].first = "b_g_P";
+            items.insert(items.end(), {{"U_K_tap_1", &uk1}, {"U_K_tap_2", &uk2}});
+        }
+        if (reasoning)
+            items.insert(items.end(), {{"W_Q_R", &qr},
+                                       {"gamma_Q_R", &gqr},
+                                       {"W_g_R", &gr},
+                                       {"b_g_R", &bgr},
+                                       {"pos_bias_R", &br},
+                                       {"sink_key_R", &sr},
+                                       {"sink_bias_R", &sbr},
+                                       {"W_rho", &rho},
+                                       {"b_rho", &brho}});
+        return items;
     }
 };
+
+static __global__ void unit_rms(const float *x, float *out, int h) {
+    int off = blockIdx.x * h;
+    float ss = 0;
+    for (int j = threadIdx.x; j < h; j += 256)
+        ss += x[off + j] * x[off + j];
+    float inv = rsqrtf(sum256(ss) / h + Eps);
+    for (int j = threadIdx.x; j < h; j += 256)
+        out[off + j] = x[off + j] * inv;
+}
+inline M normalized(M x) {
+    M y(x.r, x.c);
+    unit_rms<<<x.r, 256>>>(x.p, y.p, x.c);
+    return y;
+}
 
 static __global__ void norm(float *x, const float *gamma, const float *bias = nullptr) {
     int i = blockIdx.x * B + threadIdx.x, j = i % J;
@@ -337,9 +465,13 @@ struct Attention {
 // The bank's absolute positions remain meaningful when writes are frozen.
 // One warp handles a query/head, with a stable online softmax initialized
 // to the learnable sink. The sink contributes denominator but no value.
-static __global__ void attend(View bank, Attention f, int limit, int start, const int *parents) {
+static __global__ void attend(View bank, Attention f, int limit, int start, const int *parents,
+                              int prompt = 0, const Recall *recall = nullptr, const float *rho = nullptr,
+                              const float *brho = nullptr) {
     int r = blockIdx.x, a = threadIdx.x / 32, l = threadIdx.x % 32;
     int j = a * B + l, i = r * J + j, idx = r * A + a;
+    if (recall && (!f.gate[r] || !recall[r].count || !recall[r].cap))
+        return;
     if (!f.gate[r]) {
         f.mix[i] = f.mix[i + 32] = 0.f;
         return;
@@ -348,16 +480,28 @@ static __global__ void attend(View bank, Attention f, int limit, int start, cons
     float peak = warp_sum(u * f.sink[j] + v * f.sink[j + 32]) * .125f + f.sb[a];
     float den = 1.f, x = 0.f, y = 0.f;
     int row = start + r, dist = 0;
+    if (recall)
+        row = recall[r].rows[0];
+    else if (!parents && row >= limit) {
+        dist = row - limit + 1;
+        row = limit - 1;
+    }
     while (row >= 0) {
-        if (row < limit && (a >= Nonlocal || dist >= 2) && bank.keep[row]) {
+        if (recall || (row < limit && (a >= Nonlocal || dist >= 2) && bank.keep[row])) {
             int k = row * J + j;
             float z = warp_sum(u * bank.keys[k] + v * bank.keys[k + 32]) * .125f +
-                      f.bias[a * Buckets + bucket(dist)];
+                      f.bias[a * Buckets + bucket(prompt ? max(0, prompt - 1 - row) : dist)];
             float next = fmaxf(peak, z), old = expf(peak - next), p = expf(z - next);
             den = den * old + p;
             x = x * old + p * bank.values[k];
             y = y * old + p * bank.values[k + 32];
             peak = next;
+        }
+        if (recall) {
+            if (++dist == recall[r].count)
+                break;
+            row = recall[r].rows[dist];
+            continue;
         }
         if (parents && row >= start) {
             int parent = parents[row - start];
@@ -369,6 +513,12 @@ static __global__ void attend(View bank, Attention f, int limit, int start, cons
         ++dist;
     }
     float scale = sigmoid(f.head[idx] + f.bg[a]) / den;
+    if (recall) {
+        scale *= recall[r].cap * sigmoid(rho[idx] + brho[a]);
+        f.mix[i] += scale * x;
+        f.mix[i + 32] += scale * y;
+        return;
+    }
     f.mix[i] = scale * x;
     f.mix[i + 32] = scale * y;
 }
@@ -388,6 +538,69 @@ struct Snapshot {
     std::vector<Byte> keep;
 };
 
+#if CUDART_VERSION >= 12040
+// Single-token decode. Stable scratch addresses allow reuse across requests
+// and changing caller buffers. Only the open branch reads W_corr.
+static __global__ void decide(const float *gate, cudaGraphConditionalHandle condition) {
+    cudaGraphSetConditional(condition, *gate != 0);
+}
+static __global__ void folded_mv(const float *corr, const float *mix, float *out, int rows) {
+    int r = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (r >= rows)
+        return;
+    float z = 0;
+    for (int j = lane; j < J; j += 32)
+        z += corr[r * J + j] * mix[j];
+    z = warp_sum(z);
+    if (!lane)
+        out[r] = z;
+}
+struct Conditional {
+    cudaGraphExec_t exec = nullptr;
+    M gate{1, 1}, mix{1, J}, dz;
+    explicit Conditional(M corr) : dz(1, corr.r) {
+        struct Graph {
+            cudaGraph_t g{};
+            ~Graph() {
+                if (g)
+                    cudaGraphDestroy(g);
+            }
+        } graph;
+        CU(cudaGraphCreate(&graph.g, 0));
+        cudaGraphConditionalHandle cond;
+        CU(cudaGraphConditionalHandleCreate(&cond, graph.g, 0, 0));
+        cudaGraphNode_t ready, branch, mv;
+        void *args[] = {&gate.p, &cond};
+        cudaKernelNodeParams k{};
+        k.func = reinterpret_cast<void *>(decide);
+        k.gridDim = k.blockDim = dim3(1);
+        k.kernelParams = args;
+        CU(cudaGraphAddKernelNode(&ready, graph.g, nullptr, 0, &k));
+        cudaGraphNodeParams node{};
+        node.type = cudaGraphNodeTypeConditional;
+        node.conditional.type = cudaGraphCondTypeIf;
+        node.conditional.handle = cond;
+        node.conditional.size = 1;
+#if CUDART_VERSION >= 13000
+        CU(cudaGraphAddNode(&branch, graph.g, &ready, nullptr, 1, &node));
+#else
+        CU(cudaGraphAddNode(&branch, graph.g, &ready, 1, &node));
+#endif
+        void *params[] = {&corr.p, &mix.p, &dz.p, &corr.r};
+        k.func = reinterpret_cast<void *>(folded_mv);
+        k.gridDim = dim3((corr.r + 7) / 8);
+        k.blockDim = dim3(256);
+        k.kernelParams = params;
+        CU(cudaGraphAddKernelNode(&mv, node.conditional.phGraph_out[0], nullptr, 0, &k));
+        CU(cudaGraphInstantiate(&exec, graph.g, 0));
+    }
+    ~Conditional() {
+        if (exec)
+            cudaGraphExecDestroy(exec);
+    }
+};
+#endif
+
 // A Runtime is request-local. Snapshot keys must incorporate the immutable
 // model, LUT, weights and table identity supplied by the caller.
 struct Runtime {
@@ -398,7 +611,27 @@ struct Runtime {
     Device<Byte> keep;
     int capacity, shards, special;
     int committed = 0, written = 0, pending = 0;
-    bool decoding = false;
+    bool decoding = false, capture = false, has_recall = false;
+    int prompt_end = 0;
+    Device<Recall> plan;
+    mutable M corr, bound_head;
+#if CUDART_VERSION >= 12040
+    mutable std::shared_ptr<Conditional> graph;
+#endif
+    void prepare(M lm_head) const {
+        if (!w.multi || bound_head.p == lm_head.p)
+            return;
+        corr = mm(lm_head, w.out);
+        bound_head = lm_head;
+#if CUDART_VERSION >= 12040
+        graph.reset();
+#endif
+    }
+    void set_plan(const std::vector<Recall> &rows) {
+        plan = rows.empty() ? Device<Recall>{} : Device<Recall>(rows);
+        has_recall =
+            std::any_of(rows.begin(), rows.end(), [](const Recall &r) { return r.count && r.cap; });
+    }
 
     Runtime(Weights weights, int context, int special_base, int partitions = 1, uint64_t id = 0)
         : w(std::move(weights)), identity(id), keys(context, J), values(context, J), keep(context),
@@ -409,7 +642,9 @@ struct Runtime {
         cfg.validate();
         profile = cfg;
         committed = written = pending = 0;
-        decoding = false;
+        decoding = capture = false;
+        prompt_end = 0;
+        set_plan({});
     }
     void enter_decode() {
         require(!pending, "uncommitted prompt");
@@ -454,7 +689,7 @@ struct Runtime {
     // shards before adding the semantic tap, normalizing keys or applying SiLU.
     void stage(int n, const M &tap, const Projection &p, const Byte *live) {
         require(!pending && n > 0 && n <= capacity - committed, "bank capacity or pending step");
-        if (!profile.alpha || frozen()) {
+        if (!profile.alpha || (frozen() && !capture)) {
             pending = n;
             return;
         }
@@ -465,7 +700,18 @@ struct Runtime {
         CU(cudaMemcpyAsync(keep.p + committed, live, n, cudaMemcpyDeviceToDevice));
         CU(cudaMemcpyAsync(k.p, p.keys.p, size_t(n) * J * 4, cudaMemcpyDeviceToDevice));
         CU(cudaMemcpyAsync(v.p, p.values.p, size_t(n) * J * 4, cudaMemcpyDeviceToDevice));
-        mm(tap, w.uk, false, true, 1, k, 1);
+        if (w.multi) {
+            // Three raw [n,H] planes stacked vertically. Keep inputs read-only.
+            int h = w.uk.c;
+            require(tap.c == 3 * h, "expected three tap planes");
+            auto planes = tap.view(3 * n, h);
+            int off = 0;
+            for (auto u : {w.uk, w.uk1, w.uk2}) {
+                mm(normalized(planes.view(n, h, off)), u, false, true, 1, k, 1);
+                off += n * h;
+            }
+        } else
+            mm(tap, w.uk, false, true, 1, k, 1);
         norm<<<n * A, B>>>(k.p, w.gk.p, w.bk.p);
         M act = mm(v, w.v1, false, true);
         activate<<<blocks(act.size()), 256>>>(act.p, act.size());
@@ -473,17 +719,33 @@ struct Runtime {
         pending = n;
     }
 
-    M query(const M &hidden, const M &gate, const int *parents = nullptr) const {
+    M read_mix(const M &hidden, const M &gate, const int *parents = nullptr, M mix = {}) const {
         int n = hidden.r;
         require(n == pending && gate.size() == n, "invalid query shape");
         if (!profile.alpha)
-            return M(n, hidden.c).zero();
-        M q = mm(hidden, w.wq, false, true), head = mm(hidden, w.wg, false, true), mix(n, J);
+            return M(n, J).zero();
+        M q = mm(hidden, w.wq, false, true), head = mm(hidden, w.wg, false, true);
+        if (!mix.p)
+            mix = M(n, J);
         norm<<<n * A, B>>>(q.p, w.gq.p);
         Attention f{q.p, gate.p, head.p, w.bias.p, w.sink.p, w.sb.p, w.bg.p, mix.p};
-        attend<<<n, 256>>>({keys.p, values.p, keep.p}, f, frozen() ? written : committed + n, committed,
-                           parents);
-        M delta = mm(mix, w.out, false, true);
+        int limit = frozen() ? written : committed + n;
+        if (w.multi && prompt_end)
+            limit = std::min(limit, prompt_end);
+        attend<<<n, 256>>>({keys.p, values.p, keep.p}, f, limit, committed, parents,
+                           w.multi ? (prompt_end ? prompt_end : limit) : 0);
+        if (has_recall) {
+            M qr = mm(hidden, w.qr, false, true), gr = mm(hidden, w.gr, false, true);
+            M rho = mm(hidden, w.rho, false, true);
+            norm<<<n * A, B>>>(qr.p, w.gqr.p);
+            Attention r{qr.p, gate.p, gr.p, w.br.p, w.sr.p, w.sbr.p, w.bgr.p, mix.p};
+            attend<<<n, 256>>>({keys.p, values.p, keep.p}, r, limit, committed, nullptr, 0, plan.p, rho.p,
+                               w.brho.p);
+        }
+        return mix;
+    }
+    M query(const M &hidden, const M &gate, const int *parents = nullptr) const {
+        M delta = mm(read_mix(hidden, gate, parents), w.out, false, true);
         scale_delta<<<blocks(delta.size()), 256>>>(delta.p, gate.p, delta.size(), delta.c);
         return delta;
     }
@@ -494,10 +756,38 @@ struct Runtime {
         require(z.r == hidden.r && z.c == lm_head.r && hidden.c == lm_head.c, "invalid logits shape");
         if (!profile.alpha)
             return 0;
+        prepare(lm_head);
+#if CUDART_VERSION >= 12040
+        if (w.multi && z.r == 1) {
+            int driver;
+            CU(cudaDriverGetVersion(&driver));
+            if (driver >= 12040) {
+                if (!graph)
+                    graph = std::make_shared<Conditional>(corr);
+                auto &g = *graph;
+                Device<Top2> picks(shards);
+                Device<int> active(1);
+                CU(cudaMemsetAsync(active.p, 0, sizeof(int)));
+                top2<<<dim3(1, shards), 256>>>(z.p, z.c, picks.p);
+                reduce_gate<<<1, 1>>>(picks.p, 1, shards, special, profile, g.gate.p, active.p, plan.p);
+                read_mix(hidden, g.gate, parents, g.mix);
+                scale_delta<<<2, 256>>>(g.mix.p, g.gate.p, J, J);
+                CU(cudaGraphLaunch(g.exec, 0));
+                add_logits<<<blocks(z.c), 256>>>(z.p, g.dz.p, g.gate.p, z.c, z.c, special);
+                return active.cpu()[0];
+            }
+        }
+#endif
         M gate(z.r, 1);
-        int count = open(z, shards, special, profile, gate);
+        int count = open(z, shards, special, profile, gate, plan.p);
         if (count) {
-            M dz = mm(query(hidden, gate, parents), lm_head, false, true);
+            M dz;
+            if (w.multi) {
+                M mix = read_mix(hidden, gate, parents);
+                scale_delta<<<blocks(mix.size()), 256>>>(mix.p, gate.p, mix.size(), J);
+                dz = mm(mix, corr, false, true);
+            } else
+                dz = mm(query(hidden, gate, parents), lm_head, false, true);
             add_logits<<<blocks(z.size()), 256>>>(z.p, dz.p, gate.p, z.size(), z.c, special);
         }
         return count;
@@ -513,7 +803,7 @@ struct Runtime {
         }
         for (int i = 0; i < int(slots.size()); ++i) {
             int slot = slots[i];
-            if (!profile.alpha || frozen() || slot == i)
+            if (!profile.alpha || (frozen() && !capture) || slot == i)
                 continue;
             int dst = committed + i, src = committed + slot;
             for (float *a : {keys.p, values.p})
