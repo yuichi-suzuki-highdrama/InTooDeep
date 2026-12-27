@@ -692,8 +692,12 @@ void test_v31(const Fixture &fixture, const Tables &t) {
     z[0] = 8;
     z[V + Special] = 1;
     z[(prompt + 10) * V] = 5;
-    auto run = [&](bool serial, bool reasoning) {
+    auto run = [&](bool serial, bool reasoning, float scale = .5f, bool continuation = false) {
         Session session(file, fixture.dir / "donor.egm", fixture.dir / "lut.bin", n);
+        auto cfg = profile(session.settings());
+        cfg.local_scale = scale;
+        cfg.continuation_enabled = continuation;
+        session.begin(cfg);
         session.set_prompt_length(prompt);
         session.prepare(head);
         vector<float> result;
@@ -728,7 +732,7 @@ void test_v31(const Fixture &fixture, const Tables &t) {
         };
         step(0, prompt, false);
         session.enter_decode();
-        require(session.needs_tap() == reasoning, "reasoning capture flag");
+        require(session.needs_tap() == (reasoning || continuation), "reasoning capture flag");
         if (serial) {
             for (int i = prompt; i < n; ++i) {
                 step(i, 1, false);
@@ -757,7 +761,33 @@ void test_v31(const Fixture &fixture, const Tables &t) {
                 step(prompt, 70, true);
             step(prompt + 70, n - prompt - 70, false);
         }
-        require(!session.needs_tap() && bool(session.recall_size()) == reasoning, "final refresh");
+        require(session.needs_tap() == continuation && bool(session.recall_size()) == reasoning,
+                "final refresh");
+        if (continuation) {
+            require(session.bank_materialized_tokens() == prompt && session.committed_tokens() == n,
+                    "unflushed continuation");
+            session.flush_continuation();
+            auto saved = session.snapshot();
+            require(session.frozen_read_limit() == prompt && session.bank_materialized_tokens() == n &&
+                        equal(saved.ids.begin(), saved.ids.end(), ids.begin()), "continuation bounds");
+            auto next = [&](bool reuse) {
+                session.begin(cfg);
+                session.set_prompt_length(n);
+                vector<int> prefix(ids.begin(), ids.begin() + n - 1);
+                if (reuse)
+                    require(session.restore(saved, prefix) == n - 1, "restore accepted path");
+                else {
+                    session.stage(prefix, taps(0, n - 1));
+                    session.commit(n - 1);
+                }
+                session.stage({ids[n - 1]}, taps(n - 1, 1));
+                M out = constant(1, V, 0);
+                session.apply(out, hidden.view(1, H, (n - 1) * H), head);
+                session.commit(1);
+                return out.cpu();
+            };
+            close_enough(next(true), next(false), "continuation next-turn parity");
+        }
         return result;
     };
     auto serial = run(true, true);
@@ -799,6 +829,35 @@ void test_v31(const Fixture &fixture, const Tables &t) {
     close_enough(causal(prompt), causal(n), "unsegmented prefix invariance");
     cout << "PASS causal v3.1 training and runtime prefix invariance\n";
     require(raw.cpu() == original, "tap mutated");
+    for (bool order : {false, true}) {
+        model.L = make_unique<LocalParams>();
+        if (order)
+            model.L->order = make_unique<Param>(normal(1, 6, .5f));
+        auto ecphoric = export_weights(model, basis);
+        auto meta = manifest(seq, E, 1, .25f, true, order);
+        meta.think_open = m.think_open;
+        meta.think_close = m.think_close;
+        save(file, meta, ecphoric);
+        auto disabled = run(true, true, 0);
+        require(!memcmp(serial.data(), disabled.data(), serial.size() * sizeof(float)),
+                "zero-scale v31 bit parity");
+        auto linear = run(true, true);
+        require(linear != serial, "local path inactive");
+        auto tree = run(false, true);
+        close_enough(linear, tree, "v32 speculative suffix alignment");
+        require(tree == run(false, true, .5f, true), "turn one changed");
+        Features local;
+        local.init(doc, basis, t, Projector(basis.F, basis.G, 1), head, Special, meta);
+        auto batch = local.batch(doc, Special);
+        auto dz = mm(model.forward(batch, batch.real).delta, head, false, true).cpu();
+        auto want = z;
+        for (int i = 2; i < n; ++i)
+            if (!z[i * V])
+                for (int j = 0; j < Special; ++j)
+                    want[i * V + j] += dz[i * V + j] * local.plan[i].scale;
+        close_enough(linear, want, "v32 training/runtime parity");
+    }
+    cout << "PASS v3.2 roundtrip, zero scale, linear/tree alignment and continuation parity\n";
     m.rho_cap = 0;
     save(file, m, w);
     auto muted = run(false, false);
@@ -856,6 +915,43 @@ int main(int argc, char **argv) try {
     using namespace epca;
     using namespace epca::tests;
     Context device;
+    if (argc == 8 && std::string(argv[1]) == "--forward") {
+        // Export actual Session logits for an independent PyTorch comparison.
+        Tables tables(argv[3], argv[4]);
+        fit::Corpus data(argv[5], tables);
+        require(data.h.version == 3, "expected three tap planes");
+        auto head = Frozen(argv[6]).load();
+        require(head.c == data.h.hidden && head.r == data.h.vocab, "test head mismatch");
+        std::ofstream stream(argv[7], std::ios::binary);
+        stream.exceptions(std::ios::badbit | std::ios::failbit);
+        for (const auto &doc : data.docs) {
+            Session session(argv[2], argv[3], argv[4], doc.n);
+            require(doc.prompt <= doc.n, "test prompt must end at a predictor");
+            session.set_prompt_length(doc.prompt);
+            auto hidden = doc.final_state();
+            int split = doc.prompt ? std::min(doc.n, doc.prompt) : doc.n;
+            for (int start : {0, split}) {
+                if (start == doc.n)
+                    break;
+                if (start)
+                    session.enter_decode();
+                int count = start ? doc.n - start : split;
+                M taps(count, 3 * doc.width);
+                for (int j = 0; j < 3; ++j)
+                    CU(cudaMemcpy(taps.p + j * count * doc.width, doc.tap + (j * doc.n + start) * doc.width,
+                                  count * doc.width * 4, cudaMemcpyHostToDevice));
+                session.stage(std::vector<int>(doc.tokens + start, doc.tokens + start + count), taps);
+                auto x = hidden.view(count, doc.width, start * doc.width);
+                auto logits = mm(x, head, false, true);
+                session.apply(logits, x, head);
+                auto values = logits.cpu();
+                stream.write(reinterpret_cast<const char *>(values.data()), values.size() * sizeof(float));
+                session.commit(count);
+            }
+        }
+        stream.close();
+        return 0;
+    }
     test_stride();
     test_plan();
     bool regressions = argc == 2 && std::string(argv[1]) == "--regressions";

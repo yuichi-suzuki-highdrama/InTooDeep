@@ -151,7 +151,7 @@ impl Writer<'_> {
             let planes = match self.layers.len() {
                 1 if s.taps.is_empty() => vec![s.tap],
                 3 if s.tap.is_empty() && s.taps.len() == 3 => s.taps,
-                _ => bail!("expected tap for v21 or three taps for v31"),
+                _ => bail!("expected tap for v21 or three taps for v31 or v32"),
             };
             for plane in planes.into_iter().chain([s.final_h]) {
                 ensure!(
@@ -221,11 +221,13 @@ impl Writer<'_> {
 }
 
 pub fn dump(m: &ArgMatches) -> Result<Value> {
-    let multi = m.get_one::<String>("arch").is_some_and(|s| s == "v31");
+    let multi = m
+        .get_one::<String>("arch")
+        .is_some_and(|s| s == "v31" || s == "v32");
     let layers = if multi {
         ensure!(
             m.value_source("tap-layer") != Some(clap::parser::ValueSource::CommandLine),
-            "use --tap-layers with v31"
+            "use --tap-layers with v31 or v32"
         );
         extract::tap_layers(
             m.get_one::<String>("tap-layers")
@@ -235,7 +237,7 @@ pub fn dump(m: &ArgMatches) -> Result<Value> {
     } else {
         ensure!(
             !m.contains_id("tap-layers"),
-            "use --arch v31 for --tap-layers"
+            "use --arch v31 or v32 for --tap-layers"
         );
         vec![number(m, "tap-layer")]
     };
@@ -329,17 +331,24 @@ fn verify(path: &Path, seq: &[u8; 56]) -> Result<Value> {
     let f = |i| f32::from_bits(u(i));
     let (hidden, vocab, e) = (u(20), u(24), u(28));
     let multi = &seq[..8] == b"EPCASEQ3";
+    let v32 = u(8) == 32;
     if multi {
+        let valid = if v32 {
+            &h[..8] == b"EPCAW032" && matches!(u(16), 33 | 34)
+        } else {
+            &h[..8] == b"EPCAW031" && u(8) == 31 && matches!(u(16), 19 | 28)
+        };
         ensure!(
-            &h[..8] == b"EPCAW031"
-                && u(8) == 31
-                && matches!(u(16), 19 | 28)
+            valid
                 && u(68) == 1
                 && u(112) == word(seq, 36)
                 && (0.0..=1.0).contains(&f(116))
                 && (f(116) == 0.
-                    || (u(16) == 28 && u(120) != u(124) && u(120) < vocab && u(124) < vocab)),
-            "invalid v31 adapter"
+                    || ((v32 || u(16) == 28)
+                        && u(120) != u(124)
+                        && u(120) < vocab
+                        && u(124) < vocab)),
+            "invalid multi-tap adapter"
         );
     } else {
         ensure!(
@@ -405,7 +414,7 @@ fn verify(path: &Path, seq: &[u8; 56]) -> Result<Value> {
             shapes[i].0 = name;
         }
         shapes.extend([("U_K_tap_1", 512, hidden), ("U_K_tap_2", 512, hidden)]);
-        if u(16) == 28 {
+        if v32 || u(16) == 28 {
             shapes.extend([
                 ("W_Q_R", 512, hidden),
                 ("gamma_Q_R", 1, 512),
@@ -417,6 +426,18 @@ fn verify(path: &Path, seq: &[u8; 56]) -> Result<Value> {
                 ("W_rho", 8, hidden),
                 ("b_rho", 1, 8),
             ]);
+        }
+    }
+    if v32 {
+        shapes.extend([
+            ("gamma_K_L", 1, 512),
+            ("W_V_L", 512, 512),
+            ("gamma_V_L", 1, 512),
+            ("b_L", 1, 8),
+            ("lambda_L_logit", 1, 1),
+        ]);
+        if u(16) == 34 {
+            shapes.push(("order_gate_L", 1, 6));
         }
     }
     for (i, (name, r, c)) in shapes.into_iter().enumerate() {
@@ -456,10 +477,14 @@ fn verify(path: &Path, seq: &[u8; 56]) -> Result<Value> {
         left -= n as u64;
     }
     let mut result = json!({
-        "format": if multi {"EPCAW031"} else {"EPCAW001"},
+        "format": if v32 {"epca-ecphoric-v32-f32-le-row-major"} else if multi {"EPCAW031"} else {"EPCAW001"},
         "tensors":u(16),"bytes":offset,"shards":u(64),
         "tau_margin":f(72),"delta_margin":f(76),"alpha":f(80),"folded_scale":f(84)
     });
+    if v32 {
+        result["magic"] = json!("EPCAW032");
+        result["order_gate"] = json!(u(16) == 34);
+    }
     if multi {
         result["rho_cap"] = json!(f(116));
         result["tap_layers"] = json!([u(92), u(112) & 65535, u(112) >> 16]);
@@ -565,11 +590,36 @@ pub fn invoke(m: &ArgMatches, calibrate: bool) -> Result<Value> {
             .arg(budget.to_string());
         report = Some(file);
     } else {
-        let arch = if multi { "v31" } else { "v21" };
+        let arch = m
+            .get_one::<String>("arch")
+            .map_or(if multi { "v31" } else { "v21" }, String::as_str);
         ensure!(
-            m.get_one::<String>("arch").is_none_or(|s| s == arch),
+            multi == (arch != "v21"),
             "architecture disagrees with cache"
         );
+        if arch == "v32" {
+            let importance = string(m, "error-importance").parse::<f32>()?;
+            ensure!(
+                importance.is_finite() && importance >= 0.,
+                "invalid error importance"
+            );
+            command
+                .arg(if m.get_flag("order-gate") {
+                    "--order-gate"
+                } else {
+                    "--no-order-gate"
+                })
+                .arg("--error-importance")
+                .arg(importance.to_string());
+        } else {
+            ensure!(
+                !m.get_flag("order-gate")
+                    && !m.get_flag("no-order-gate")
+                    && m.value_source("error-importance")
+                        != Some(clap::parser::ValueSource::CommandLine),
+                "local training options require --arch v32"
+            );
+        }
         if let Some(spec) = m.get_one::<String>("tap-layers") {
             ensure!(
                 multi && extract::tap_layers(spec)? == layers,
@@ -617,6 +667,14 @@ pub fn invoke(m: &ArgMatches, calibrate: bool) -> Result<Value> {
         Some(file) => verify(&file.tmp, &header)?,
         None => json!({}),
     };
+    if !calibrate {
+        let v32 = m.get_one::<String>("arch").is_some_and(|s| s == "v32");
+        ensure!(
+            v32 == result["order_gate"].is_boolean()
+                && (!v32 || result["order_gate"] == m.get_flag("order-gate")),
+            "trainer returned a different architecture"
+        );
+    }
     if let Some(file) = &report {
         let grid = json_file(&file.tmp)?;
         ensure!(

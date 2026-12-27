@@ -50,6 +50,39 @@ fn help_lists_all_commands() -> Result<()> {
 }
 
 #[test]
+fn ecphoric_training_options() -> Result<()> {
+    let dir = Path::new(".");
+    for cmd in ["dump", "train"] {
+        let help = String::from_utf8(cli(dir, &[cmd, "--help"])?.stdout)?;
+        assert!(help.contains("v21, v31, v32"));
+        if cmd == "train" {
+            for arg in ["--order-gate", "--no-order-gate", "--error-importance"] {
+                assert!(help.contains(arg));
+            }
+        }
+    }
+    let out = cli(
+        dir,
+        &[
+            "train",
+            "--cache",
+            ".",
+            "--bridge",
+            ".",
+            "--out",
+            "unused.epca",
+            "--arch",
+            "v32",
+            "--order-gate",
+            "--no-order-gate",
+        ],
+    )?;
+    assert!(!out.status.success());
+    assert!(String::from_utf8(out.stderr)?.contains("cannot be used with"));
+    Ok(())
+}
+
+#[test]
 fn bridge_uses_raw_anchors_and_canonical_subwords() -> Result<()> {
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();

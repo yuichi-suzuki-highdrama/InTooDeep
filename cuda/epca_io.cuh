@@ -215,7 +215,8 @@ static __global__ void unpack(const Byte *data, const Byte *scales, float *out, 
     EACH(i, count) out[i] = dequant(data[i], scales[i / 32]);
 }
 
-inline M gather_table(const Tables &t, const Rows &rows, int site, bool shuffle, int first, int heads) {
+inline M gather_table(const Tables &t, const Rows &rows, int site, bool shuffle, int first, int heads,
+                      int order = -1) {
     int n = int(rows.live.size()), width = t.h.width;
     require(first >= 0 && heads >= 1 && first + heads <= TableHeads && n > 0 &&
                 rows.suffixes.size() == rows.live.size(),
@@ -225,6 +226,8 @@ inline M gather_table(const Tables &t, const Rows &rows, int site, bool shuffle,
     for (int i = 0; i < n; ++i)
         if (rows.live[i]) {
             for (int j = 0; j < heads; ++j) {
+                if (order >= 0 && (first + j) / PerOrder != order)
+                    continue;
                 uint64_t r = t.hash[site].row(rows.suffixes[i], first + j, shuffle);
                 size_t dst = (size_t(i) * heads + j) * width;
                 std::memcpy(data.data() + dst, t.file.p + t.h.data_offset[site] + r * width, width);
@@ -278,11 +281,12 @@ struct Projector {
         }
     }
 
-    rt::Projection partial(const Tables &tables, const Rows &rows, bool shuffle, const Shard &part) const {
+    rt::Projection partial(const Tables &tables, const Rows &rows, bool shuffle, const Shard &part,
+                           int order = -1) const {
         int n = int(rows.live.size());
         rt::Projection p{M(n, J), M(n, key_size)};
         for (int s = 0; s < 2; ++s) {
-            M e = gather_table(tables, rows, s, shuffle, part.first, heads);
+            M e = gather_table(tables, rows, s, shuffle, part.first, heads, order);
             place(p.values, s * K, mm(e, part.f[s], false, true));
             if (key_size == K)
                 place(p.keys, s * K / 2, mm(e, part.wk[s], false, true));
@@ -291,7 +295,7 @@ struct Projector {
         }
         return p;
     }
-    rt::Projection apply(const Tables &tables, const Rows &rows, bool shuffle) const {
+    rt::Projection apply(const Tables &tables, const Rows &rows, bool shuffle, int order = -1) const {
         int n = int(rows.live.size());
         rt::Projection total;
         for (const auto &part : parts) {
@@ -300,13 +304,13 @@ struct Projector {
                 vector<float> x, y;
                 {
                     Context device(part.device);
-                    auto local = partial(tables, rows, shuffle, part);
+                    auto local = partial(tables, rows, shuffle, part, order);
                     x = local.values.cpu();
                     y = local.keys.cpu();
                 }
                 p = {M(n, J, x), M(n, key_size, y)};
             } else
-                p = partial(tables, rows, shuffle, part);
+                p = partial(tables, rows, shuffle, part, order);
             if (!total.keys.p) {
                 total = p;
                 continue;
@@ -319,6 +323,26 @@ struct Projector {
     }
 };
 
+// Exported W_K projects both sites into a shared J-vector. Apply the
+// per-site gains before their sum, preserving head-aligned shard boundaries.
+static __global__ void scale_orders(float *dst, const float *src, const float *logits,
+                                    size_t size, int width) {
+    EACH(i, size) dst[i] = src[i] * sigmoid(logits[(i % width) / (width / Orders)]);
+}
+inline Projector ordered_projector(const rt::Weights &w, int shards) {
+    M f[2], wk[2];
+    for (int s = 0; s < 2; ++s) {
+        auto scale = [&](M x) {
+            M y(x.r, x.c);
+            scale_orders<<<blocks(x.size()), 256>>>(y.p, x.p, w.order.p + s * Orders, x.size(), x.c);
+            return y;
+        };
+        f[s] = scale(w.f[s]);
+        wk[s] = scale(w.wk[s]);
+    }
+    return Projector(f, wk, shards);
+}
+
 inline void check_pair(const SequenceHeader &seq, const Tables &tab) {
     require(((!std::memcmp(seq.magic, "EPCASEQ1", 8) && seq.version == 1) ||
              (!std::memcmp(seq.magic, "EPCASEQ3", 8) && seq.version == 3 &&
@@ -329,7 +353,8 @@ inline void check_pair(const SequenceHeader &seq, const Tables &tab) {
                 tab.lut.size() <= seq.vocab && seq.table_tag == tab.table_tag && seq.lut_tag == tab.lut_tag,
             "cache / table / LUT mismatch");
 }
-inline EpcaManifest manifest(const SequenceHeader &seq, int e, int shards, float cap = 0) {
+inline EpcaManifest manifest(const SequenceHeader &seq, int e, int shards, float cap = 0, bool v32 = false,
+                             bool order = false) {
     EpcaManifest m{};
     std::memcpy(m.magic, "EPCAW001", 8);
     m.version = 1;
@@ -339,6 +364,11 @@ inline EpcaManifest manifest(const SequenceHeader &seq, int e, int shards, float
         std::memcpy(m.magic, "EPCAW031", 8);
         m.version = 31;
         m.tensor_count = cap ? EPCA_TENSORS_PR : EPCA_TENSORS_P;
+        if (v32) {
+            std::memcpy(m.magic, "EPCAW032", 8);
+            m.version = 32;
+            m.tensor_count = order ? EPCA_TENSORS_PRL_ORDER : EPCA_TENSORS_PRL;
+        }
         m.tap_1 = uint16_t(seq.reserved);
         m.tap_2 = uint16_t(seq.reserved >> 16);
         m.rho_cap = cap;
@@ -373,21 +403,26 @@ inline rt::Profile profile(const EpcaManifest &m) {
 }
 inline uint64_t layout(EpcaHeader &header, rt::Weights &w, bool exporting) {
     auto &m = header.manifest;
-    bool multi = m.version == 31;
-    bool full = m.tensor_count == EPCA_TENSORS_PR;
+    bool v32 = m.version == 32, multi = m.version == 31 || v32;
+    bool order = v32 && m.tensor_count == EPCA_TENSORS_PRL_ORDER;
+    bool full = v32 || m.tensor_count == EPCA_TENSORS_PR;
     if (multi)
-        require(!std::memcmp(m.magic, "EPCAW031", 8) && m.flags == EPCA_PROMPT_BANK &&
-                    (full || m.tensor_count == EPCA_TENSORS_P) && m.tap_layer < m.tap_1 &&
+        require(!std::memcmp(m.magic, v32 ? "EPCAW032" : "EPCAW031", 8) && m.flags == EPCA_PROMPT_BANK &&
+                    (v32 ? (order || m.tensor_count == EPCA_TENSORS_PRL)
+                         : (full || m.tensor_count == EPCA_TENSORS_P)) && m.tap_layer < m.tap_1 &&
                     m.tap_1 < m.tap_2 && m.rho_cap >= 0 && m.rho_cap <= 1 && (full || !m.rho_cap) &&
                     (!m.rho_cap ||
                      (m.think_open != m.think_close && m.think_open < m.vocab && m.think_close < m.vocab)),
-                "invalid v3.1 manifest");
+                "invalid multi-tap manifest");
     else
         require(!std::memcmp(m.magic, "EPCAW001", 8) && m.version == 1 &&
                     m.tensor_count == EPCA_TENSOR_COUNT,
                 "invalid v2.1 manifest");
     if (exporting)
-        require(w.multi == multi && w.reasoning == full, "adapter architecture mismatch");
+        require(w.multi == multi && w.reasoning == full && w.ecphoric == v32 &&
+                    w.order_gate == order, "adapter architecture mismatch");
+    w.ecphoric = v32;
+    w.order_gate = order;
     w.multi = multi;
     w.reasoning = full;
     require(m.header_bytes == sizeof(header) && m.hidden > 0 && m.hidden <= 65536 && m.vocab > 1 &&
@@ -400,10 +435,12 @@ inline uint64_t layout(EpcaHeader &header, rt::Weights &w, bool exporting) {
             "invalid EPCA manifest");
     profile(m).validate();
     uint32_t h = m.hidden, e = m.site_dim;
-    uint32_t dims[EPCA_TENSORS_PR][2] = {{K, e}, {J, e}, {K, e},       {J, e}, {J, h}, {1, J}, {J, h},
-                                         {1, J}, {1, J}, {A, Buckets}, {A, B}, {1, A}, {K, J}, {J, K},
-                                         {A, h}, {1, A}, {h, J},       {J, h}, {J, h}, {J, h}, {1, J},
-                                         {A, h}, {1, A}, {A, Buckets}, {A, B}, {1, A}, {A, h}, {1, A}};
+    uint32_t dims[EPCA_TENSORS_PRL_ORDER][2] = {
+        {K, e}, {J, e}, {K, e},       {J, e}, {J, h}, {1, J}, {J, h},
+        {1, J}, {1, J}, {A, Buckets}, {A, B}, {1, A}, {K, J}, {J, K},
+        {A, h}, {1, A}, {h, J},       {J, h}, {J, h}, {J, h}, {1, J},
+        {A, h}, {1, A}, {A, Buckets}, {A, B}, {1, A}, {A, h}, {1, A},
+        {1, J}, {J, J}, {1, J},       {1, A}, {1, 1}, {1, 6}};
     uint64_t off = sizeof(header);
     int i = 0;
     for (auto [name, t] : w.tensors()) {
@@ -473,6 +510,7 @@ class Session {
     EpcaManifest meta{};
     rt::Weights weights;
     Projector projector;
+    std::unique_ptr<Projector> ordered;
     rt::Runtime bank;
     vector<int> ids, parents;
     Device<int> tree;
@@ -498,8 +536,13 @@ class Session {
 
     const EpcaManifest &settings() const { return meta; }
     int length() const { return bank.committed; }
+    int committed_tokens() const { return bank.committed; }
+    int frozen_read_limit() const { return bank.written; }
+    int bank_materialized_tokens() const { return bank.bank_materialized_tokens; }
+    void flush_continuation() { bank.flush_continuation(); }
     bool needs_tap() const {
-        return bank.profile.alpha > 0 && (!bank.frozen() || (enabled() && selector.thinking));
+        return bank.profile.alpha > 0 &&
+               (!bank.frozen() || bank.profile.continuation_enabled || (enabled() && selector.thinking));
     }
     void prepare(const M &head) const {
         require(unsigned(head.r) == meta.vocab && unsigned(head.c) == meta.hidden, "head shape");
@@ -507,7 +550,7 @@ class Session {
     }
     void begin() { begin(profile(meta)); }
     void begin(rt::Profile cfg) {
-        require(!weights.multi || cfg.prompt_bank, "v3.1 requires a fixed prompt");
+        require(!weights.multi || cfg.prompt_bank, "multi-tap adapters require a fixed prompt");
         selector = {};
         bank.begin(cfg);
         ids.clear();
@@ -556,7 +599,7 @@ class Session {
         parents = branches;
         tree = parents.empty() ? Device<int>{} : Device<int>(parents);
         Rows rows;
-        if (enabled() || bank.capture)
+        if (enabled() || bank.capture || bank.local_enabled())
             rows = tables.select(ids.data(), start, n, 0, parents.empty() ? nullptr : parents.data());
         vector<rt::Recall> plan;
         if (enabled()) {
@@ -575,12 +618,20 @@ class Session {
                 }
             }
         }
-        if (!bank.capture) {
-            // Avoid even faulting in a donor page during prompt-only decode.
+        if (!bank.capture && !bank.local_enabled()) {
             bank.stage(n, {}, {}, nullptr);
         } else {
             Device<Byte> live(rows.live);
-            bank.stage(n, tap, projector.apply(tables, rows, bank.profile.shuffle), live.p);
+            rt::Projection p, local;
+            bool gated_local = bank.local_enabled() && weights.order_gate;
+            if (bank.capture || !gated_local)
+                p = projector.apply(tables, rows, bank.profile.shuffle);
+            if (gated_local) {
+                if (!ordered)
+                    ordered = std::make_unique<Projector>(ordered_projector(weights, bank.shards));
+                local = ordered->apply(tables, rows, bank.profile.shuffle);
+            }
+            bank.stage(n, tap, p, live.p, local);
         }
         bank.set_plan(plan);
     }

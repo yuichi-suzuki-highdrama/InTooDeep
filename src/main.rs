@@ -39,12 +39,12 @@ fn cli() -> Command {
     let cache = required("cache", "Sequence cache directory");
     let arch = opt(
         "arch",
-        "Adapter architecture (default v21 for dump, inferred for training)",
+        "Adapter architecture (default v21 for dump, v21/v31 inferred for training, explicit v32)",
     )
-    .value_parser(["v21", "v31"]);
+    .value_parser(["v21", "v31", "v32"]);
     let taps = opt(
         "tap-layers",
-        "Three increasing layer indices for v31 (default 11,21,31)",
+        "Three increasing layer indices for v31/v32 (default 11,21,31)",
     );
     let shards = opt("shards", "Donor projection partitions")
         .default_value("1")
@@ -73,7 +73,7 @@ fn cli() -> Command {
             .about("Capture contiguous frozen states or import an existing JSONL state dump")
             .arg(target).arg(required("donor-engram", "Directory produced by extract"))
             .arg(bridge.clone()).arg(required("corpus", "JSONL documents with train and val splits"))
-            .arg(switch("states", "Import input_ids, tap (v21) or taps (v31), and final_h without Python"))
+            .arg(switch("states", "Import input_ids, tap (v21) or taps (v31/v32), and final_h without Python"))
             .arg(arch.clone()).arg(taps.clone())
             .arg(number("tap-layer", "Zero-based read-only layer entry").default_value("13"))
             .arg(number("special-base", "First protected output ID (default 120000 or vocab size)"))
@@ -87,11 +87,14 @@ fn cli() -> Command {
             .about("Fit the ridge bridge, factor W_V and train the adapter")
             .arg(exe.clone()).arg(cache.clone()).arg(bridge).arg(shards.clone())
             .arg(arch).arg(taps)
+            .arg(switch("order-gate", "Learn six local site/order gates (v32)").conflicts_with("no-order-gate"))
+            .arg(switch("no-order-gate", "Keep full local basis amplitude (v32 default)"))
+            .arg(opt("error-importance", "CE multiplier on weighted base errors (v32)").default_value("2.5"))
             .arg(opt("rho-cap","Maximum reasoning trust, 0 disables the bank").default_value("0"))
             .arg(number("think-open","Opening marker ID").default_value("120029"))
             .arg(number("think-close","Closing marker ID").default_value("120030"))
-            .arg(opt("margin-weight","v31 hard rival loss coefficient").default_value("0.5"))
-            .arg(opt("margin-target","v31 target margin gain").default_value("0.5"))
+            .arg(opt("margin-weight","v31/v32 hard rival loss coefficient").default_value("0.5"))
+            .arg(opt("margin-target","v31/v32 target margin gain").default_value("0.5"))
             .arg(number("epochs", "Training passes").default_value("24"))
             .arg(opt("lr", "AdamW learning rate").default_value("0.0003"))
             .arg(opt("kl-retain", "Base-hit KL coefficient").default_value("2.5"))
@@ -280,6 +283,7 @@ mod tests {
                 "dump",
                 "train",
                 "calibrate",
+                "train",
                 "eval",
                 "eval",
                 "eval",

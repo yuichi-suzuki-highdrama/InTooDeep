@@ -4,6 +4,7 @@ Generates every weight locally in a temporary directory. Requires NumPy and
 PyTorch. The file format writer here is independent of the Rust extractor.
 """
 from contextlib import contextmanager
+import gc
 import io
 import json
 import math
@@ -15,6 +16,7 @@ import sys
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import torch
@@ -24,6 +26,7 @@ from torch.nn import functional as F
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 import vllm_epca_hook as hook  # noqa: E402
+from serve_epca import Chat  # noqa: E402
 
 EXT = ".exe" if os.name == "nt" else ""
 CLI = ROOT / "target" / "release" / ("engram-graft" + EXT)
@@ -42,6 +45,9 @@ def scratch():
     try:
         yield path
     finally:
+        # Mock wrappers and module hooks can form cycles holding table
+        # mappings. Windows requires all views released before unlinking.
+        gc.collect()
         shutil.rmtree(path)
 
 
@@ -380,6 +386,20 @@ def pipeline_v31(root, model, target, tables, bridge):
         def forward(self, input_ids, use_cache=False):
             return self.lm_head(self.layers(self.embedding(input_ids)))
 
+        config = SimpleNamespace()
+        generation_config = SimpleNamespace(eos_token_id=1)
+
+        def prepare_inputs_for_generation(self, ids):
+            return {"input_ids": ids}
+
+        def generate(self, input_ids, max_new_tokens, **kwargs):
+            step = input_ids
+            for _ in range(max_new_tokens):
+                scores = self(**self.prepare_inputs_for_generation(step))
+                step = scores[:, -1].argmax(-1, keepdim=True)
+                input_ids = torch.cat((input_ids, step), dim=1)
+            return input_ids
+
     net = Multi(model.lm_head.weight.detach().numpy())
     net.layers = nn.Sequential(nn.Identity(), nn.Identity(), nn.Identity())
     net.embedding = model.embedding
@@ -392,6 +412,9 @@ def pipeline_v31(root, model, target, tables, bridge):
             "--bridge", bridge, "--donor-engram", tables, "--special-base", SPECIAL)
     assert run(*dump, "--corpus", source, "--out-dir", cache)["format"] == "EPCASEQ3"
     raw = (cache / "val" / "sequences.bin").read_bytes()
+    dump32 = tuple("v32" if arg == "v31" else arg for arg in dump)
+    run(*dump32, "--corpus", source, "--out-dir", root / "multi32")
+    assert (root / "multi32/val/sequences.bin").read_bytes() == raw
     assert raw[:8] == b"EPCASEQ3" and struct.unpack_from("<II", raw, 32) == (0, 1 | (2 << 16))
     np.testing.assert_array_equal(np.frombuffer(raw, "<f4", offset=64+4*(2*n+1)).reshape(4,n,H),
                                   [*doc["taps"], doc["final_h"]])
@@ -471,7 +494,142 @@ def pipeline_v31(root, model, target, tables, bridge):
             run("calibrate", "--cache", root / "causal", "--weights", biased, "--exe", TRAINER,
                 "--report", report_file, "--out", root / "causal.epca")
             check_report(biased_paths, net, causal, json.loads(report_file.read_text()))
+    pipeline_v32(root, net, doc, fit[:-1] + (root / "v32.epca",), cache,
+                 (root / "v32.epca", *paths[1:]))
     print("PASS v3.1 three-plane capture, training, both banks, phase refresh, hooks and cache validation")
+
+
+@torch.no_grad()
+def pipeline_v32(root, net, doc, fit, cache, paths):
+    out, egm, lut = paths
+    head = net.lm_head.weight
+    ids, p = doc["input_ids"][:-1], doc["prompt_len"]
+    x = torch.tensor(doc["final_h"])
+    base = F.linear(x, head)
+    taps = [torch.tensor(plane) for plane in doc["taps"]]
+
+    def planes(index):
+        return [t[index] for t in taps]
+
+    def forward(reader):
+        reader.reset(prompt_len=p)
+        reader.append(ids[:p], planes(slice(p)))
+        reader.append(ids[p:], planes(slice(p, None)) if reader.cap else None, decode=True)
+        return reader.correct(x, base, head)
+
+    assert "importance" in run(*fit, "--arch", "v32", "--error-importance", "NaN", reject=True)
+    for order in (False, True):
+        cap = .7 if order else 0
+        flag = "--order-gate" if order else "--no-order-gate"
+        result = run(*fit, "--arch", "v32", flag, "--rho-cap", cap, "--think-open", 28,
+                     "--think-close", 29, "--error-importance", 2.5)
+        reader = hook.EPCA(*paths)
+        assert result["format"] == reader.meta["format"] == "epca-ecphoric-v32-f32-le-row-major"
+        assert result["tensors"] == 33 + order and reader.meta["order_gate"] == order
+        report = root / "v32.json"
+        calibrated = root / "v32-calibrated.epca"
+        run("calibrate", "--cache", cache, "--weights", out, "--exe", TRAINER, "--report", report,
+            "--out", calibrated)
+        assert calibrated.read_bytes()[128:] == out.read_bytes()[128:]
+        check_report(paths, net, doc, json.loads(report.read_text()))
+        raw = root / "logits.bin"
+        subprocess.run([CUDA_TEST, "--forward", out, egm, lut, cache / "val/sequences.bin",
+                        cache / "target_head.bin", raw], check=True)
+        cuda = torch.from_numpy(np.fromfile(raw, "<f4")).view_as(base)
+        actual = forward(reader)
+        torch.testing.assert_close(cuda, actual, atol=1e-5, rtol=2e-5)
+
+        # Strip just the local descriptors and payload, retaining identical P+R tensors.
+        data = bytearray(out.read_bytes())
+        end = struct.unpack_from("<Q", data, 128 + 28 * 48 + 32)[0]
+        struct.pack_into("<8sIII", data, 0, b"EPCAW031", 31, 4096, 28)
+        data[128 + 28*48:4096] = bytes(4096 - 128 - 28*48)
+        prior = root / "prior.epca"
+        prior.write_bytes(data[:end])
+        disabled = hook.EPCA(*paths, local_scale=0)
+        legacy = forward(hook.EPCA(prior, egm, lut))
+        with patch.object(disabled, "_local", side_effect=AssertionError("unexpected local lookup")):
+            assert torch.equal(forward(disabled).view(torch.int32), legacy.view(torch.int32))
+        assert not torch.equal(actual, legacy)
+        if not cap:
+            with patch.object(disabled.tables, "gather", side_effect=AssertionError("unexpected gather")):
+                disabled.append([7], None, decode=True)
+                disabled.correct(x[:1], base[:1], head)
+
+        # An ordinary prompt ending in a live token must use its own suffix,
+        # before any decode token is available. Include a barrier and two siblings.
+        prompt = [6, 7, 8, 9]
+        tree = [10, 11, 12, 13, 14]
+        parents, path = [-1, -1, 0, 1, 3], [1, 3, 4]
+        prefix = len(prompt)
+        zeros = torch.zeros_like(base)
+        reader.reset(prompt_len=prefix)
+        reader.append(prompt, planes(slice(prefix)))
+        saved = reader.snapshot()
+        with patch.object(reader.tables, "gather", wraps=reader.tables.gather) as gather:
+            reader.correct(x[3:4], zeros[:1], head)
+            expected, live, _ = reader.tables.suffixes(prompt, (reader.tables.pad,) * 4)
+            assert live[-1] and gather.call_count == 2
+            for call in gather.call_args_list:
+                np.testing.assert_array_equal(call.args[1], expected[-1:])
+        reader.stage([31])
+        assert not reader._local(torch.ones(1, 8, 64), torch.tensor([prefix])).any()
+        reader.commit(0)
+        reader.stage(tree, parents=parents)
+        branch = reader.correct(x[4:9], zeros[:5], head)
+        reader.commit(0)
+        assert reader.snapshot().ids == tuple(prompt)
+        selected = [i + prefix for i in path]
+        accepted = [tree[i] for i in path]
+        reader.stage(accepted)
+        linear = reader.correct(x[selected], zeros[:3], head)
+        torch.testing.assert_close(branch[path], linear, atol=1e-5, rtol=2e-5)
+        reader.commit(3)
+        reader.reset(prefix=saved, prompt_len=prefix)
+        for i in path:
+            reader.append([tree[i]], None, decode=True)
+            serial = reader.correct(x[[prefix+i]], zeros[:1], head)
+            torch.testing.assert_close(branch[[i]], serial, atol=1e-5, rtol=2e-5)
+
+        reuse = hook.EPCA(*paths, continuation_enabled=True)
+        reuse.reset(prompt_len=prefix)
+        reuse.append(prompt, planes(slice(prefix)))
+        reuse.stage(tree, planes(slice(4, 9)), parents=parents)
+        assert torch.equal(branch, reuse.correct(x[4:9], zeros[:5], head))
+        reuse.commit(len(path), path)
+        assert reuse.frozen_read_limit == reuse.bank_materialized_tokens == prefix
+        before = reuse.correct(x[selected], zeros[:3], head)
+        reuse.flush_continuation()
+        assert reuse.frozen_read_limit == prefix and reuse.bank_materialized_tokens == reuse.committed_tokens
+        assert torch.equal(before, reuse.correct(x[selected], zeros[:3], head))
+        bank = reuse.snapshot()
+        assert bank.ids == tuple(prompt + accepted)
+        reuse.reset(prefix=bank, prompt_len=8)
+        reuse.append([15], planes([9]))
+        reader.reset(prompt_len=8)
+        reader.append(prompt + accepted + [15], planes([0, 1, 2, 3, *selected, 9]))
+        torch.testing.assert_close(reuse.correct(x[[9]], zeros[:1], head),
+                                   reader.correct(x[[9]], zeros[:1], head), atol=1e-5, rtol=2e-5)
+        print(f"PASS v3.2 {flag} roundtrip, zero scale, tree, continuation and CUDA/PyTorch logits")
+
+
+    # Exercise server controls and matching-prefix replay without external model files.
+    tokenizer = SimpleNamespace(apply_chat_template=lambda messages, **kw: messages[0]["content"],
+                                encode=lambda text, **kw: list(map(int, text.split())),
+                                decode=lambda tokens, **kw: " ".join(map(str, tokens)))
+    with hook.attach(net, *paths, continuation_enabled=True) as adapter:
+        chat = Chat(tokenizer, adapter)
+        request = dict(messages=[dict(role="user", content="6 7 8 9")], max_tokens=3)
+        chat(dict(request, ds_engram_local_scale=0))
+        assert adapter.memory.local_scale == 0 and len(chat.prefix.ids) == 6
+        request["messages"][0]["content"] = " ".join(map(str, (*chat.prefix.ids, 10, 11)))
+        with patch.object(adapter.memory, "_append", wraps=adapter.memory._append) as append:
+            cached = chat(request)
+            assert append.call_args_list[0].args[0] == [10, 11]
+        assert adapter.memory.local_scale == .5
+        chat.prefix = None
+        assert chat(request) == cached
+    print("PASS server scale override, committed-prefix replay and fresh-prefill parity")
 
 
 def pipeline(root, *, single=False):

@@ -287,7 +287,10 @@ struct Profile {
     float alpha = Daily, tau_margin = 2.40f, delta_margin = 1.f;
     bool shuffle = false, prompt_bank = true;
     Phases phases{};
+    float local_scale = .5f;
+    bool continuation_enabled = false;
     void validate() const {
+        require(std::isfinite(local_scale) && local_scale >= 0, "invalid local scale");
         auto p = phases;
         require(p.first_refresh >= 0 && p.refresh_every >= 0 &&
                     std::isfinite(p.think_scale + p.answer_scale + p.think_tau) && p.think_scale >= 0 &&
@@ -394,6 +397,8 @@ static __global__ void add_logits(float *base, const float *delta, const float *
 struct Weights {
     M f[2], wk[2], uk, bk, wq, gq, gk, bias, sink, sb, v1, v2, wg, bg, out;
     bool multi = false, reasoning = false;
+    bool ecphoric = false, order_gate = false;
+    M gkl, vl, gvl, bl, lambda, order;
     M uk1, uk2, qr, gqr, gr, bgr, br, sr, sbr, rho, brho;
     std::vector<std::pair<const char *, M *>> tensors() {
         std::vector<std::pair<const char *, M *>> items{
@@ -423,6 +428,11 @@ struct Weights {
                                        {"sink_bias_R", &sbr},
                                        {"W_rho", &rho},
                                        {"b_rho", &brho}});
+        if (ecphoric)
+            items.insert(items.end(), {{"gamma_K_L", &gkl}, {"W_V_L", &vl}, {"gamma_V_L", &gvl},
+                                       {"b_L", &bl}, {"lambda_L_logit", &lambda}});
+        if (order_gate)
+            items.emplace_back("order_gate_L", &order);
         return items;
     }
 };
@@ -532,6 +542,24 @@ struct Projection {
     M values, keys;
 };
 
+// One warp per head. The local donor never receives semantic taps, the
+// episodic MLP or attention over earlier rows. Training shares this forward.
+static __global__ void complete(float *out, const float *mix, const float *q, const float *k,
+                                const float *v, const Byte *live, const float *bias,
+                                const float *lambda, float scale, const float *active = nullptr,
+                                float *gates = nullptr) {
+    int t = blockIdx.x, a = threadIdx.x / 32, lane = threadIdx.x % 32;
+    size_t h = size_t(t) * A + a, i = h * B + lane;
+    float g = 0;
+    if (live[t] && (!active || active[t]))
+        g = sigmoid(warp_sum(q[i] * k[i] + q[i + 32] * k[i + 32]) * .125f + bias[a]);
+    if (gates && !lane)
+        gates[h] = g;
+    float gain = scale * sigmoid(*lambda) * g;
+    out[i] = mix[i] + gain * v[i];
+    out[i + 32] = mix[i + 32] + gain * v[i + 32];
+}
+
 struct Snapshot {
     uint64_t identity = 0;
     // Without a caller-provided immutable model key, a snapshot only
@@ -617,6 +645,12 @@ struct Runtime {
     int capacity, shards, special;
     int committed = 0, written = 0, pending = 0;
     bool decoding = false, capture = false, has_recall = false;
+    // written is the frozen prompt read limit. Rows beyond it are
+    // reasoning scratch or accepted continuation rows for the next turn.
+    int bank_materialized_tokens = 0;
+    bool local_enabled() const { return profile.alpha && w.ecphoric && profile.local_scale; }
+    Projection local;
+    Device<Byte> local_live;
     int prompt_end = 0;
     Device<Recall> plan;
     mutable M corr, bound_head;
@@ -657,7 +691,9 @@ struct Runtime {
     void begin(Profile cfg = {}) {
         cfg.validate();
         profile = cfg;
-        committed = written = pending = 0;
+        committed = written = bank_materialized_tokens = pending = 0;
+        local = {};
+        local_live = {};
         decoding = capture = false;
         prompt_end = 0;
         set_plan({});
@@ -667,20 +703,25 @@ struct Runtime {
         decoding = true;
     }
     bool frozen() const { return decoding && profile.prompt_bank; }
-    // Prefix only, never save generated positions skipped during decoding.
+    void flush_continuation() {
+        require(!pending, "commit candidates before flushing");
+        if (profile.continuation_enabled && profile.alpha)
+            bank_materialized_tokens = committed;
+    }
     Snapshot snapshot(const std::vector<int> &ids) const {
-        require(ids.size() >= size_t(written) && !pending, "incomplete prefix");
+        int count = bank_materialized_tokens;
+        require(ids.size() >= size_t(count) && !pending, "incomplete prefix");
         Snapshot s;
         s.identity = identity;
         s.origin = keep.owner;
         s.cache_class = profile.cache_class();
-        if (!written || !profile.alpha)
+        if (!count || !profile.alpha)
             return s;
-        s.ids.assign(ids.begin(), ids.begin() + written);
-        s.keys = keys.view(written, J).cpu();
-        s.values = values.view(written, J).cpu();
-        s.keep.resize(written);
-        CU(cudaMemcpy(s.keep.data(), keep.p, written, cudaMemcpyDeviceToHost));
+        s.ids.assign(ids.begin(), ids.begin() + count);
+        s.keys = keys.view(count, J).cpu();
+        s.values = values.view(count, J).cpu();
+        s.keep.resize(count);
+        CU(cudaMemcpy(s.keep.data(), keep.p, count, cudaMemcpyDeviceToHost));
         return s;
     }
     int restore(const Snapshot &s, const std::vector<int> &ids) {
@@ -698,13 +739,27 @@ struct Runtime {
         CU(cudaMemcpy(keys.p, s.keys.data(), n * J * 4, cudaMemcpyHostToDevice));
         CU(cudaMemcpy(values.p, s.values.data(), n * J * 4, cudaMemcpyHostToDevice));
         CU(cudaMemcpy(keep.p, s.keep.data(), n, cudaMemcpyHostToDevice));
-        return committed = written = int(n);
+        return committed = written = bank_materialized_tokens = int(n);
     }
 
     // Stage a contiguous chunk or speculative candidates. Project all donor
     // shards before adding the semantic tap, normalizing keys or applying SiLU.
-    void stage(int n, const M &tap, const Projection &p, const Byte *live) {
+    void stage(int n, const M &tap, const Projection &p, const Byte *live,
+               const Projection &ordered = {}) {
         require(!pending && n > 0 && n <= capacity - committed, "bank capacity or pending step");
+        if (frozen() && profile.continuation_enabled)
+            capture = true;
+        if (local_enabled()) {
+            const auto &src = w.order_gate ? ordered : p;
+            require(src.keys.r == n && src.keys.c == J && src.values.r == n && src.values.c == J && live,
+                    "missing local donor projection");
+            local_live = Device<Byte>(n);
+            CU(cudaMemcpyAsync(local_live.p, live, n, cudaMemcpyDeviceToDevice));
+            local = {mm(src.values, w.vl, false, true), M(n, J)};
+            CU(cudaMemcpyAsync(local.keys.p, src.keys.p, size_t(n) * J * 4, cudaMemcpyDeviceToDevice));
+            norm<<<n * A, B>>>(local.keys.p, w.gkl.p);
+            norm<<<n * A, B>>>(local.values.p, w.gvl.p);
+        }
         if (!profile.alpha || (frozen() && !capture)) {
             pending = n;
             return;
@@ -758,6 +813,9 @@ struct Runtime {
             attend<<<n, 256>>>({keys.p, values.p, keep.p}, r, limit, committed, nullptr, 0, plan.p, rho.p,
                                w.brho.p);
         }
+        if (local_enabled())
+            complete<<<n, 256>>>(mix.p, mix.p, q.p, local.keys.p, local.values.p, local_live.p, w.bl.p,
+                                  w.lambda.p, profile.local_scale, gate.p);
         return mix;
     }
     M query(const M &hidden, const M &gate, const int *parents = nullptr) const {
@@ -836,7 +894,9 @@ struct Runtime {
         }
         committed += accepted;
         if (profile.alpha && !frozen())
-            written = committed;
+            written = bank_materialized_tokens = committed;
+        local = {};
+        local_live = {};
         pending = 0;
         set_plan({});
     }

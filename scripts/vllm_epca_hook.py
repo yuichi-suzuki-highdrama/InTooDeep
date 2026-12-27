@@ -1,4 +1,4 @@
-"""InTooDeep EPCA v2.1 / v3.1 reference adapter and optional training-state capture.
+"""InTooDeep EPCA v2.1 / v3.1 / v3.2 reference adapter and optional training-state capture.
 
 Use attach(model, weights, egm, lut) on a PyTorch causal LM with a linear
 output projection. Call adapter.feed(input_ids) before each forward. Use
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import copy
 import json
 import math
 import os
@@ -49,22 +50,24 @@ def _tag(data: bytes) -> int:
 def _weights(path: Path, device: torch.device):
     with path.open("rb") as file:
         header = file.read(4096)
-        _check(len(header) == 4096 and header[:8] in (b"EPCAW001", b"EPCAW031"), "bad .epca header")
+        _check(len(header) == 4096 and header[:8] in (b"EPCAW001", b"EPCAW031", b"EPCAW032"), "bad .epca header")
         (version, size, count, hidden, vocab, e, heads, width, value_width,
          buckets, nonlocal_heads, special, target_base, donor_base, shards,
          flags, tau, ramp, alpha, folded, eps, tap, lut_tag, table_tag) = struct.unpack_from(
             "<16I5fI2Q", header, 8
         )
-        multi = header[:8] == b"EPCAW031"
+        v32 = header[:8] == b"EPCAW032"
+        multi = v32 or header[:8] == b"EPCAW031"
         cap = opening = closing = 0
         layers = (tap,)
         if multi:
             second, third, cap, opening, closing = struct.unpack_from("<HHfII", header, 112)
             layers = (tap, second, third)
-            _check(version == 31 and size == 4096 and count in (19, 28) and flags == 1
+            _check(version == (32 if v32 else 31) and size == 4096 and flags == 1
+                   and count in ((33, 34) if v32 else (19, 28))
                    and tap < second < third and 0 <= cap <= 1 and
-                   (not cap or (count == 28 and opening != closing and max(opening, closing) < vocab)),
-                   "invalid v3.1 manifest")
+                   (not cap or ((v32 or count == 28) and opening != closing and max(opening, closing) < vocab)),
+                   "invalid multi-tap manifest")
         else:
             _check((version, size, count) == (1, 4096, 17), "unsupported .epca version")
         _check((heads, width, value_width, buckets, nonlocal_heads) == (8, 64, 256, 8, 4),
@@ -91,10 +94,15 @@ def _weights(path: Path, device: torch.device):
                 aliases[name] = name + "_P"
             shapes = [(aliases.get(name, name), r, c) for name, r, c in shapes]
             shapes.extend([("U_K_tap_1", J, hidden), ("U_K_tap_2", J, hidden)])
-            if count == 28:
+            if v32 or count == 28:
                 shapes.extend([("W_Q_R", J, hidden), ("gamma_Q_R", 1, J), ("W_g_R", 8, hidden),
                                ("b_g_R", 1, 8), ("pos_bias_R", 8, 8), ("sink_key_R", 8, 64),
                                ("sink_bias_R", 1, 8), ("W_rho", 8, hidden), ("b_rho", 1, 8)])
+        if v32:
+            shapes.extend([("gamma_K_L", 1, J), ("W_V_L", J, J), ("gamma_V_L", 1, J),
+                           ("b_L", 1, HEADS), ("lambda_L_logit", 1, 1)])
+            if count == 34:
+                shapes.append(("order_gate_L", 1, 6))
         offset = 4096
         for i, (name, r, c) in enumerate(shapes):
             spec = struct.unpack_from("<24sIIQQ", header, 128 + 48 * i)
@@ -113,6 +121,8 @@ def _weights(path: Path, device: torch.device):
                 hidden=hidden, vocab=vocab, site_dim=e, special=special, tap=tap,
                 donor_base=donor_base, target_base=target_base, lut_tag=lut_tag,
                 table_tag=table_tag, alpha=alpha, tau=tau, ramp=ramp, prompt_bank=bool(flags))
+    meta.update(version=version, order_gate=count == 34,
+                format="epca-ecphoric-v32-f32-le-row-major" if v32 else header[:8].decode())
     return meta, weights
 
 
@@ -172,11 +182,14 @@ class _Tables:
         self.fp8 = np.ldexp(np.where(bits & 128, -mant, mant).astype(np.float32),
                             np.maximum(1, exp) - 10)
 
-    def suffixes(self, tokens: list[int], previous: tuple[int, ...]):
+    def suffixes(self, tokens: list[int], previous: tuple[int, ...], parents=None):
         suffix = previous
         result = np.empty((len(tokens), 4), dtype=np.uint64)
         keep = np.zeros(len(tokens), dtype=bool)
         for i, token in enumerate(tokens):
+            if parents is not None:
+                p = parents[i]
+                suffix = previous if p == -1 else tuple(result[p])
             n = int(self.count[token]) if 0 <= token < len(self.count) else 0
             if n:
                 suffix = (tuple(self.ids[token, :n][::-1]) + suffix)[:4]
@@ -259,10 +272,20 @@ class ThinkSelector:
     def __init__(self, pad, first, every):
         self.pad, self.first, self.every = pad, first, every
         self.seen = set()
+        self.prefix = None
         self.pending = []
         self.published = ()
         self.thinking = False
         self.committed = 0
+
+    def branch(self):
+        state = copy.copy(self)
+        state.pending = self.pending.copy()
+        if self.prefix is None:
+            state.prefix, state.seen = self.seen, set()
+        else:
+            state.seen = self.seen.copy()
+        return state
 
     def advance(self, token, gram, live, pos, meta, prompt):
         if prompt and live:
@@ -276,7 +299,8 @@ class ThinkSelector:
             refresh = True
         elif self.thinking and not prompt:
             order = gram.index(self.pad) if self.pad in gram else 4
-            if live and order >= 2 and gram not in self.seen:
+            if (live and order >= 2 and gram not in self.seen
+                    and (self.prefix is None or gram not in self.prefix)):
                 self.seen.add(gram)
                 # Same eviction key as CUDA. The oldest row loses an exact tie.
                 self.pending.insert(0, (order, max(gram[:order]), pos))
@@ -298,7 +322,8 @@ class EPCA:
     def __init__(self, weights, egm, lut, *, device="cpu", alpha=None, shuffle=False,
                  tau_margin=None, delta_margin=None, prompt_bank=None, shards=1,
                  rho_cap=None, first_refresh=64, refresh_every=128, think_scale=.75,
-                 answer_scale=1., think_tau=None, think_rho_cap=None):
+                 answer_scale=1., think_tau=None, think_rho_cap=None, local_scale=.5,
+                 continuation_enabled=False):
         self.device = torch.device(device)
         self.meta, self.w = _weights(Path(weights), self.device)
         self.tables = _Tables(Path(egm), Path(lut), self.meta)
@@ -311,6 +336,9 @@ class EPCA:
                "invalid margin profile")
         _check(shards in (1, 2, 4, 8), "expected 1, 2, 4 or 8 shards")
         self.multi = self.meta["multi"]
+        _check(type(continuation_enabled) is bool, "invalid continuation setting")
+        self.continuation_enabled = continuation_enabled
+        self.local_scale = .5
         self.cap = self.meta["rho_cap"]
         if rho_cap is not None:
             override = float(rho_cap)
@@ -327,7 +355,7 @@ class EPCA:
         self._head = None
         self.shards = shards
         self._owner = object()
-        self.reset(alpha=self.meta["alpha"] if alpha is None else alpha, shuffle=shuffle)
+        self.reset(alpha=self.meta["alpha"] if alpha is None else alpha, shuffle=shuffle, local_scale=local_scale)
 
     @property
     def namespace(self) -> str:
@@ -335,7 +363,15 @@ class EPCA:
         return "base" if self.alpha == 0 else "shuffled" if self.shuffle else "real"
 
     def reset(self, *, alpha=None, shuffle=None, prefix: Prefix | None = None, reuse=None,
-              prompt_len=None):
+              prompt_len=None, local_scale=None):
+        if local_scale is not None:
+            _check(type(local_scale) in (int, float) and math.isfinite(local_scale) and local_scale >= 0,
+                   "invalid local scale")
+            self.local_scale = float(local_scale)
+        self._staged = None
+        self._parents = None
+        self._tokens = []
+        self.frozen_read_limit = 0
         if alpha is not None:
             _check(math.isfinite(alpha) and alpha >= 0, "invalid alpha")
             self.alpha = float(alpha)
@@ -360,7 +396,8 @@ class EPCA:
         n = len(prefix.ids) if reuse is None else reuse
         _check(0 <= n <= len(prefix.ids), "invalid prefix length")
         self.ids = list(prefix.ids[:n])
-        self.length = n
+        self.length = self.frozen_read_limit = n
+        self._tokens = self.ids.copy()
         self.keys = prefix.keys[:n].clone()
         self.values = prefix.values[:n].clone()
         self.live = prefix.live[:n].clone()
@@ -368,7 +405,22 @@ class EPCA:
         if self.cap:
             self._advance(self.ids, suffix, live, True)
 
+    @property
+    def committed_tokens(self):
+        return self._staged[0] if self._staged else self.length
+
+    @property
+    def bank_materialized_tokens(self):
+        return len(self.ids)
+
+    def flush_continuation(self):
+        """Expose accepted rows to future snapshots without changing this turn's read limit."""
+        _check(self._staged is None, "commit candidates before flushing")
+        if self.continuation_enabled and self.alpha:
+            self.ids.extend(self._tokens[len(self.ids):])
+
     def snapshot(self) -> Prefix:
+        _check(self._staged is None, "commit candidates before caching")
         _check(self.alpha > 0 and len(self.ids) > 0, "no active prefix")
         n = len(self.ids)
         return Prefix(self._owner, self.namespace, tuple(self.ids),
@@ -387,25 +439,80 @@ class EPCA:
                                                       len(self.history), self.meta, prompt))
 
     def needs_taps(self, tokens, decode):
-        return self.alpha and (not decode or not self.prompt_bank or
+        return self.alpha and (not decode or not self.prompt_bank or self.continuation_enabled or
                                (self.cap and (self.selector.thinking or self.meta["think_open"] in tokens)))
 
     @torch.no_grad()
     def append(self, ids: Tensor | Iterable[int], tap: Tensor | None, *, decode=False) -> None:
+        _check(self._staged is None, "commit staged candidates first")
+        self._append(_tokens(ids), tap, decode)
+
+    @torch.no_grad()
+    def stage(self, ids, tap=None, *, parents=None):
+        """Verify a linear chunk or tree. Query slots are consecutive absolute indices."""
+        _check(self._staged is None and self.prompt_bank, "expected a frozen bank and no pending step")
         tokens = _tokens(ids)
+        if parents is None:
+            parents = list(range(-1, len(tokens) - 1))
+        else:
+            parents = _tokens(parents)
+        _check(len(parents) == len(tokens) and all(-1 <= p < i for i, p in enumerate(parents)),
+               "invalid candidate parents")
+        start = self.length
+        saved = self.last, self.decoding
+        self._append(tokens, tap, True, parents)
+        self._parents = parents
+        self._staged = (start, saved)
+
+    @torch.no_grad()
+    def commit(self, accepted, path=None):
+        """Keep one root-to-node path, or roll back with commit(0)."""
+        _check(self._staged is not None and type(accepted) is int and 0 <= accepted <= len(self._parents),
+               "invalid accepted count")
+        path = list(range(accepted)) if path is None else list(path)
+        _check(len(path) == accepted and all(isinstance(p, int) and 0 <= p < len(self._parents)
+               and self._parents[p] == (-1 if i == 0 else path[i-1]) for i, p in enumerate(path)),
+               "expected one accepted branch")
+        start, (previous, decoding) = self._staged
+        tokens = [self._tokens[start + p] for p in path]
+        self._tokens[start:] = tokens
+        if len(self.keys) > start:
+            idx = torch.tensor(path, device=self.device, dtype=torch.long) + start
+            for name in ("keys", "values", "live"):
+                data = getattr(self, name)
+                setattr(self, name, torch.cat((data[:start], data[idx])))
+        if self.alpha and (self.cap or self.continuation_enabled):
+            suffixes, live, self.last = self.tables.suffixes(tokens, previous)
+        if self.cap and self.alpha:
+            del self.history[start:]
+            self._advance(tokens, suffixes, live, False)
+        self.length = start + accepted
+        self.decoding = decoding or bool(accepted)
+        self._parents = self._staged = None
+
+    def _append(self, tokens, tap, decode, parents=None):
         _check(all(0 <= x < self.meta["vocab"] for x in tokens), "ID outside target vocabulary")
         _check(decode or not self.decoding, "reset before prefill of a new turn")
         capture = self.needs_taps(tokens, decode)
         if capture or (self.cap and self.alpha):
-            suffixes, live, last = self.tables.suffixes(tokens, self.last)
+            suffixes, live, last = self.tables.suffixes(tokens, self.last, parents)
         if capture:
             if self.multi:
                 _check(tap is not None and len(tap) == 3, "expected three tap planes")
                 entries = [_tap(t, len(tokens), self.hidden).to(self.device) for t in tap]
             else:
                 entry = _tap(tap, len(tokens), self.hidden).to(self.device)
+        self._tokens.extend(tokens)
         if self.cap and self.alpha:
-            self._advance(tokens, suffixes, live, not decode)
+            if parents is None:
+                self._advance(tokens, suffixes, live, not decode)
+            else:
+                states = []
+                for i, p in enumerate(parents):
+                    state = (self.selector if p < 0 else states[p]).branch()
+                    states.append(state)
+                    self.history.append(state.advance(tokens[i], tuple(map(int, suffixes[i])), live[i],
+                                                      self.length + i, self.meta, False))
             self.last = last
         if not capture:
             self.length += len(tokens)
@@ -435,6 +542,7 @@ class EPCA:
         if decode and self.cap and self.keys.shape[0] < self.length:
             # A new block can follow uncaptured answer tokens.
             gap = self.length - len(self.keys)
+            self.live = F.pad(self.live, (0, gap))
             for parts in (keys, values):
                 parts.insert(1, parts[0].new_zeros((gap, HEADS, WIDTH)))
         self.keys = torch.cat(keys, 0)
@@ -442,9 +550,46 @@ class EPCA:
         self.live = torch.cat([self.live, torch.from_numpy(live).to(self.device)])
         if not decode or not self.prompt_bank:
             self.ids.extend(tokens)
+            self.frozen_read_limit = len(self.ids)
         self.last = last
         self.length += len(tokens)
         self.decoding = decode
+
+    def _ancestry(self, pos):
+        start = self.committed_tokens
+        if self._parents is None or pos < start:
+            return pos - 1
+        return start + self._parents[pos - start]
+
+    def _local(self, q, positions):
+        # Reconstruct at most four tokens per selected predictor, including t.
+        # No K/V, donor embeddings or local state are carried to the next step.
+        grams, keep = [], []
+        for pos in positions.tolist():
+            tokens = []
+            while pos >= 0 and len(tokens) < 4:
+                tokens.append(self._tokens[pos])
+                pos = self._ancestry(pos)
+            _, live, gram = self.tables.suffixes(tokens[::-1], (self.tables.pad,) * 4)
+            grams.append(gram)
+            keep.append(live[-1])
+        grams = np.asarray(grams, dtype=np.uint64)
+        keep = np.asarray(keep, dtype=bool)
+        w = self.w
+        order = w.get("order_gate_L")
+        keys, values = [], []
+        for s in (0, 1):
+            e = self.tables.gather(s, grams, keep, self.shuffle).to(self.device)
+            if order is not None:
+                gains = order.view(2, 3)[s].sigmoid()
+                e = (e.view(len(e), 3, -1) * gains[:, None]).flatten(1)
+            keys.append(self._project(e, f"W_K{s}"))
+            values.append(self._project(e, f"F{s}"))
+        k = _rms(keys[0] + keys[1], w["gamma_K_L"])
+        v = _rms(F.linear(torch.cat(values, -1), w["W_V_L"]), w["gamma_V_L"])
+        gate = torch.sigmoid((q * k).sum(-1) * .125 + w["b_L"])
+        gate.masked_fill_(~torch.as_tensor(keep, device=self.device)[:, None], 0)
+        return v * (self.local_scale * w["lambda_L_logit"].sigmoid() * gate)[..., None]
 
     def _read_reason(self, x, pos):
         thinking, rows = self.history[pos]
@@ -467,12 +612,19 @@ class EPCA:
     def _mix(self, x: Tensor, positions: Tensor) -> Tensor:
         w = self.w
         q = _rms(F.linear(x, w["W_Q"]), w["gamma_Q"])
-        limit = len(self.ids)
+        limit = self.frozen_read_limit
         if self.multi and self.prompt_len:
             limit = min(limit, self.prompt_len)
         scores = torch.einsum("nhd,mhd->nhm", q, self.keys[:limit]) * 0.125
         cols = torch.arange(limit, device=self.device)
-        dist = positions[:, None] - cols[None, :]
+        logical = positions
+        if self._parents is not None:
+            depth = []
+            for p in self._parents:
+                depth.append(self.committed_tokens if p < 0 else depth[p] + 1)
+            logical = positions.new_tensor([depth[i - self.committed_tokens]
+                                            if i >= self.committed_tokens else i for i in positions.tolist()])
+        dist = logical[:, None] - cols[None, :]
         boundaries = torch.tensor([1, 2, 4, 8, 16, 32, 64], device=self.device)
         rel = dist
         if self.multi and self.prompt_len:
@@ -492,6 +644,8 @@ class EPCA:
                 reason = self._read_reason(x[i:i+1], pos)
                 if reason is not None:
                     mix[i:i+1] += reason
+        if self.meta["version"] == 32 and self.local_scale:
+            mix += self._local(q, positions)
         return mix.flatten(1)
 
     def _delta(self, x, positions):
@@ -589,6 +743,7 @@ class Adapter:
                "a dense, unsharded lm_head.weight matching the manifest is required")
         # Eager vLLM workers can bypass lm_head.forward and call a logits
         # processor. Interpose at that boundary using the same pre-hook.
+        self._reuse = 0
         self._owner = model if vllm else head
         self._name = "compute_logits" if vllm else "forward"
         self._original = getattr(self._owner, self._name)
@@ -626,7 +781,7 @@ class Adapter:
         if self.memory.alpha == 0:
             return
         _check(self._pending is not None, "call adapter.feed(input_ids) before the backbone")
-        tokens, decode, _ = self._pending
+        tokens, decode, _, _ = self._pending
         if self.memory.needs_taps(tokens, decode):
             entry = _tap(self._tap_input(args, kwargs), len(tokens), self.memory.hidden)
             if self.memory.multi:
@@ -641,27 +796,48 @@ class Adapter:
             self._pending = self._entry = None
             return
         _check(self._pending is not None, "missing token IDs at the output projection")
-        tokens, decode, self._positions = self._pending
+        tokens, decode, self._positions, parents = self._pending
         self._start = self.memory.length
-        self.memory.append(tokens, self._entry, decode=decode)
+        if self._reuse:
+            # Transformers replays the prompt for its own KV cache. Only
+            # append the uncached tail to the independently restored bank.
+            tokens = tokens[self._reuse:]
+            if self.memory.multi:
+                self._entry = [x[self._reuse:] for x in self._entry]
+            else:
+                self._entry = self._entry[self._reuse:]
+            self._reuse = 0
+        if parents is None:
+            self.memory.append(tokens, self._entry, decode=decode)
+        else:
+            self.memory.stage(tokens, self._entry, parents=parents)
         self._pending = self._entry = None
 
-    def feed(self, input_ids, *, decode=False, positions=None):
+    def feed(self, input_ids, *, decode=False, positions=None, parents=None):
         """Bind only tokens in the next forward. positions are absolute query indices."""
         _check(not self._removed and self._pending is None, "adapter removed or previous step unfinished")
-        self._pending = (_tokens(input_ids), decode, positions)
+        _check(parents is None or decode, "speculative parents require decode")
+        self._pending = (_tokens(input_ids), decode, positions, parents)
+
+    def commit(self, accepted, path=None):
+        if self.memory.alpha:
+            self.memory.commit(accepted, path)
+
+    def flush_continuation(self):
+        _check(self._pending is None, "finish the current step before flushing")
+        self.memory.flush_continuation()
 
     def finish_prefill(self):
         """Commit a prefill chunk for which the worker skips compute_logits."""
         _check(self._pending is not None and not self._pending[1], "no pending prefill")
         self._before(None, (), {})
 
-    def __call__(self, input_ids: Tensor, *, decode=False, positions=None, **kwargs):
-        self.feed(input_ids, decode=decode, positions=positions)
+    def __call__(self, input_ids: Tensor, *, decode=False, positions=None, parents=None, **kwargs):
+        self.feed(input_ids, decode=decode, positions=positions, parents=parents)
         return self.model(input_ids=input_ids, **kwargs)
 
     @torch.inference_mode()
-    def generate(self, input_ids: Tensor, **kwargs):
+    def generate(self, input_ids: Tensor, *, epca_prefix=None, **kwargs):
         """Start a fresh single-sequence Transformers generation with KV caching.
 
         Bind the actual token slice chosen by prepare_inputs_for_generation,
@@ -671,7 +847,14 @@ class Adapter:
         _check(input_ids.ndim == 2 and input_ids.shape[0] == 1 and kwargs.get("use_cache", True)
                and kwargs.get("num_beams", 1) == 1 and kwargs.get("num_return_sequences", 1) == 1
                and kwargs.get("past_key_values") is None, "expected one fresh, cached sequence")
-        self.reset(prompt_len=input_ids.shape[1])
+        reuse = 0
+        if epca_prefix is not None and epca_prefix.namespace == self.memory.namespace:
+            for a, b in zip(epca_prefix.ids, input_ids[0, :-1].tolist()):
+                if a != b:
+                    break
+                reuse += 1
+        self.reset(prompt_len=input_ids.shape[1], prefix=epca_prefix if reuse else None, reuse=reuse)
+        self._reuse = reuse
         kwargs["use_cache"] = True
         prepare = self.model.prepare_inputs_for_generation
         overridden = "prepare_inputs_for_generation" in vars(self.model)
@@ -702,6 +885,7 @@ class Adapter:
 
     def reset(self, **kwargs):
         self._pending = self._entry = None
+        self._reuse = 0
         self.memory.reset(**kwargs)
 
     def remove(self):

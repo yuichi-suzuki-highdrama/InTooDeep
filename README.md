@@ -8,7 +8,7 @@ The reference pair is **DeepSeek V4.1 Flash** as donor (about 196.6 billion froz
 
 [Build and test](#build-and-test) · [Prepare and train](#prepare-and-train) · [Attach the adapter](#attach-the-adapter) · [Run a three-arm evaluation](#run-a-three-arm-evaluation) · [Reference results](#reference-results)
 
-## From EPCA v2.1 to v3.1
+## From EPCA v2.1 through v3.1 to v3.2
 
 The default **v2.1** adapter reads one layer input (L13). **v3.1** reads three (L11/21/31 on Hy4.1 Flash). Each tap is normalized to unit RMS per token and projected separately. Only the bank keys use those projections. The prompt query and head gates use just the final normalized state, `final_h`, in one hop. This keeps changes in intermediate activations during free `<think>` generation out of the query.
 
@@ -21,6 +21,20 @@ At attachment, v3.1 folds the frozen output head into `W_corr = W_LM × W_out` o
 With positive `rho_cap`, `B_R` stores up to 64 distinct canonical donor suffixes from committed reasoning tokens. It excludes prompt duplicates and favors 4-grams over 3-grams over 2-grams while protecting recent entries. The first refresh comes after 64 reasoning tokens, then every 128 and at `</think>`. Rejected branches leave no entries. Each head adds its separate read with trust `cap × sigmoid(W_rho x + b_rho)`. An empty bank adds zero. At `rho_cap=0` the selector and reasoning read are disabled.
 
 The phase settings are `think_scale=0.75`, `answer_scale=1`, `think_tau` (defaults to the usual threshold) and `think_rho_cap` (half the answer cap by default). Set these and `first_refresh` / `refresh_every` on the CUDA profile's `phases` or as Python attachment arguments.
+
+### EPCA v3.2 · Ecphoric Dual-Pathway
+
+**v3.2** retains v3.1’s asymmetric multi-tap keys, two-phase `B_P + B_R` reads and pre-folded `W_corr`. It restores a second pathway for pattern completion at the current step. For the prediction of token `t+1`, the suffix `s_t` ends **at token t**, including the last prompt token for the first prediction. Follow the committed prefix and the candidate’s own ancestors to obtain up to four canonical donor IDs. A barrier resets the suffix. The two sites supply the 2-, 3- and 4-gram embeddings `e_t`.
+
+```text
+k_L = RMSNorm(W_K e_t, gamma_K_L)
+m_L = RMSNorm(W_V_L [F0 e_t,0 || F1 e_t,1], gamma_V_L)
+gamma_t,h = keep_t * sigmoid(dot(q_P,t,h, k_L,t,h) / sqrt(64) + b_L,h)
+lambda_L = sigmoid(lambda_L_logit)
+m_t = m_P,t + rho_t * m_R,t + (local_scale * lambda_L * gamma_t) * m_L,t
+```
+
+`W_K e_t` sums both site projections and `||` concatenates their value projections. Each RMSNorm operates on 64 channels per head. The local read reuses the prompt query and keeps no local K/V history. It works during thinking and answering without a new layer tap. Set `local_scale=0` to skip local lookup and reduction and recover v3.1 logits bit for bit with the same shared weights. The hard margin and special-token safeguards still apply to the combined correction.
 
 ## Why read memory at the output?
 
@@ -90,7 +104,7 @@ Closed rows skip the attention read and keep the original logits bit for bit. Co
 | --- | --- | --- |
 | Target canonical Engram base | **92,620** | Maximum canonical ID plus one. Hy4.1 has 120,818 raw tokens and about 63.5B native memory parameters at layers 1, 11, 21 and 31. The native hash uses the canonical base. |
 | Donor canonical Engram base | **99,092** | DeepSeek V4.1 Flash 1214, layers 1 and 14, 48 prime heads across orders 2/3/4, E4M3FN tables with one UE8M0 scale per 32 values and pretrained $W_V$. |
-| Layer inputs | L13 (v2.1) or L11/21/31 (v3.1) | Zero-based, read-only. FP32 `mean4` over four iHC streams or a single stream. |
+| Layer inputs | L13 (v2.1) or L11/21/31 (v3.1 and v3.2) | Zero-based, read-only. FP32 `mean4` over four iHC streams or a single stream. |
 | Geometry | 8 heads × 64, $J=512$, value MLP $K=256$ | Four nonlocal heads require $t-q\ge2$. Four allow $t-q\ge0$. Eight log-distance buckets start at 0, 1, 2, 4, 8, 16, 32 and 64. Each head has a null sink. |
 | `tau_margin` | **2.40** | At $M_t\ge2.40$ the correction is exactly `0.0`. A winning special token also closes the gate. |
 | `delta_margin` | **1.00** | Full strength at $M_t\le1.40$ with a linear ramp to zero. The reference special cutoff is 120,000. |
@@ -213,6 +227,18 @@ Add `--arch v31 --margin-weight 0.5 --margin-target 0.5` to `train`. For the str
 
 For two-phase training, add `--rho-cap 0.25 --think-open 120029 --think-close 120030`, adjusting the marker IDs to the tokenizer. Set `prompt_len` to the actual prompt boundary and include labeled reasoning and answer tokens. The default cap is zero. Run `calibrate` with the matching cache and weights.
 
+### Training v3.2
+
+Use `dump --arch v32 --tap-layers 11,21,31` with the other dump options above and `--out-dir ./work/multi`, or reuse a matching v3.1 `EPCASEQ3` cache. Select `--arch v32` explicitly for training. A three-tap cache still defaults to v3.1. Adjust marker IDs for your tokenizer.
+
+```bash
+./target/release/engram-graft train --arch v32 --cache ./work/multi \
+  --bridge ./work/bridge --rho-cap 0.25 --think-open 120029 --think-close 120030 \
+  --no-order-gate --error-importance 2.5 --out ./work/epca_v32.epca
+```
+
+`--error-importance` multiplies CE on base errors at positive-weight positions. Use the sequence weights to select factual targets. The multiplier leaves KL, margin penalties and correct predictions unchanged. Optional `--order-gate` learns six sigmoid gains (sites 0 and 1 × orders 2, 3 and 4) on the local features. The default `--no-order-gate` preserves **1.0×** amplitude of the `SVD(Pi W_V)` basis. This was the strongest balanced setting with `local_scale=0.5`, the training and calibration scale. Run `calibrate` as above with the multi-tap cache and v3.2 weights.
+
 ### Files and interoperability
 
 [`include/epca_format.h`](include/epca_format.h) defines the little-endian, versioned C and C++ layout.
@@ -224,13 +250,13 @@ For two-phase training, add `--rho-cap 0.25 --think-open 120029 --think-close 12
 | `bridge/target_to_donor_lut.bin` or `bridge/hy41_to_ds1214_lut.bin` | Raw 16-byte `SubwordEntry` array, four packed 24-bit IDs per entry |
 | `bridge/anchors.bin` | `EPCAANC1` raw target/donor pairs. The trainer also reads `HY41ANC1`. |
 | `seq_cache/` | `target_head.bin`, `cache.json` and `sequences.bin` for each split. `EPCASEQ1` has one tap plane, `EPCASEQ3` has three. The final state follows. |
-| `*.epca` | 4 KiB header then row-major FP32 tensors. `EPCAW001` has 17 tensors, `EPCAW031` has 19 or 28 with reasoning. |
+| `*.epca` | 4 KiB header then row-major FP32 tensors. `EPCAW001` has 17 tensors, `EPCAW031` has 19 or 28 with reasoning. `EPCAW032` (`epca-ecphoric-v32-f32-le-row-major`) has 33 including the reasoning weights, or 34 with order gating. |
 
 Keep the matching donor table, LUT and adapter together. The tags cover the LUT and table header. They help detect mismatched layouts and do not verify the full model payload.
 
 ## Attach the adapter
 
-Both Python entry points detect the version. For custom v3.1 layouts pass three modules in `tap_module`. In CUDA call `session.prepare(lm_head)` at startup or let the first `apply` fold it. Pass three consecutive `[n,H]` tap planes as one `M(n,3*H)` buffer in layer order. Check `session.needs_tap(tokens)` before decode chunks that may open a reasoning block. For a fixed prompt boundary, call `session.set_prompt_length(n)` or `adapter.reset(prompt_len=n)` before prefill. `adapter.generate` uses the supplied prompt length automatically.
+Both Python entry points detect the version. For custom v3.1 or v3.2 layouts pass three modules in `tap_module`. In CUDA call `session.prepare(lm_head)` at startup or let the first `apply` fold it. Pass three consecutive `[n,H]` tap planes as one `M(n,3*H)` buffer in layer order. Check `session.needs_tap(tokens)` before decode chunks that may open a reasoning block. For a fixed prompt boundary, call `session.set_prompt_length(n)` or `adapter.reset(prompt_len=n)` before prefill. `adapter.generate` uses the supplied prompt length automatically.
 
 ### CUDA
 
@@ -249,7 +275,15 @@ auto prefix = session.snapshot();
 session.enter_decode();
 ```
 
-Pass a fifth constructor argument to select a shard count. The session checks the file tags, keeps accepted IDs in sync with the bank and applies corrections in place to eligible logits. During default prompt-only decode, `session.needs_tap()` returns false and `stage(new_ids)` skips donor reads. For a speculative tree, pass topologically ordered parents to `stage(ids, tap, parents)` with `-1` for the root, then `commit(count, path)` with the accepted slot indices. `commit(0)` rolls back the entire step. Use `begin(profile)` and `restore(prefix, prompt_ids)` for a new request. By default snapshots stay within their originating session.
+Pass a fifth constructor argument to select a shard count. The session checks the file tags, keeps accepted IDs in sync with the bank and applies corrections in place to eligible logits. With reasoning and continuation off, decode needs no taps. v3.2 still reads the local donor when its scale is positive. For a speculative tree, pass topologically ordered parents to `stage(ids, tap, parents)` with `-1` for the root, then `commit(count, path)` with the accepted slot indices. `commit(0)` rolls back the entire step. Use `begin(profile)` and `restore(prefix, prompt_ids)` for a new request. By default snapshots stay within their originating session.
+
+### Committed-Bank Continuation
+
+Set `continuation_enabled=true` on the CUDA profile or `continuation_enabled=True` at Python attachment. The default is off. Capture all decode taps when enabled. The current `B_P` stays read-only and the backbone KV remains reusable. Accepted rows beyond the prompt become available to future turns through `flush_continuation()` followed by `snapshot()`. Only tokens already processed by the backbone have taps. Feed any remaining sampled token with the next prompt.
+
+- During decode, `frozen_read_limit == prompt_len` and `frozen_read_limit <= bank_materialized_tokens <= committed_tokens`. Flushing leaves current logits unchanged.
+- Python supports `memory.stage(ids, taps, parents=parents)`, `memory.correct(...)` and `memory.commit(count, path)`. Omit parents for a linear prefix. In the eager worker pass `parents` to `feed(..., decode=True)` and call `adapter.commit`. The backbone must apply the same tree mask. Rejected siblings never reach a snapshot.
+- For the next turn, restore only matching token IDs, set the new prompt length and process the remaining suffix. The single-user example server accepts `--continuation-enabled` and `--local-scale` (request override `ds_engram_local_scale`). It caches the last EPCA snapshot and rebuilds backbone KV on each request.
 
 ### PyTorch, Transformers and vLLM
 
@@ -314,7 +348,29 @@ In a second terminal, run the same cases first with the donor disabled, then wit
 
 ## Reference results
 
-### Unseen documents
+### EPCA v3.2 on Hy 4.1 Flash + DeepSeek V4.1 Flash 1214
+
+The reported runs used the **196.6B Engram** donor. The miniature tests check parity separately. On **1,241 unseen documents**, cells show Top-1 and, where reported, NLL. Wins and losses count changes against the base model. These documents contain no reasoning trace, so `B_R` is empty.
+
+| Subset (tokens) | Base | v2.1 | v3.1 | v3.1 W/L | v3.2 | v3.2 W/L |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `entity_start_nonlocal` (6,988) | 36.76% · 4.7861 | 40.35% | 48.18% · 3.3632 | 879W / 81L | **50.14% · 3.1802** | **999W / 64L** |
+| `factual_or_entity` (19,063) | 53.06% · 3.3544 | — | 60.35% | 1,563W / 172L | **61.40% · 2.4694** | **1,731W / 141L** |
+| All tokens (51,549) | 46.03% · 3.5296 | — | 48.63% | 1,605W / 267L | **49.06% · 3.2023** | **1,752W / 193L** |
+
+For nonlocal entity starts, v3.2 won **15.6:1**. Order gating reached 49.46% (948W / 61L). Local-only reached 50.99% on this subset. Allowing high-margin rescue reduced accuracy to 46.58%, supporting the hard cutoff `tau=2.40`.
+
+**Live generation** used eight nodes, TP8, Thinking ON, `reasoning_effort=high` and `tau=2.40`.
+
+| Test | Base | EPCA v3.2 |
+| --- | ---: | --- |
+| `public_x_think_36` (SimpleQA, PopQA, MMLU-ProX-JA) | 55.6% (20/36) | **61.1%–63.9%**. Balanced `local_scale=0.5` scored 22/36 at both daily `alpha=1.0` and strong `alpha=3.333`. Daily with `local_scale=1.0` scored 23/36, including 91.7% MMLU-ProX-JA and 58.3% SimpleQA. |
+| `novel45` rare factual subset | 46.7% | **56.7%** (+10.0 pt) |
+| `dress27` strict character layout and arithmetic, `T=0.9` | — | **16/16 (100.0%)** at **123.3 tok/s** |
+
+Fixed-length `T=0` decode with a lossless FP4 draft and pre-folded `W_corr` reached **95.7 tok/s** versus **94.7 tok/s** ungrafted. The 64K continuation reused **65,512 / 65,533** prefix tokens with **66.3 ms** time to first token. These timings depend on the serving engine and hardware.
+
+### Unseen documents through v3.1
 
 Reported offline teacher-forced prediction across **1,241 held-out documents** (**51,549 tokens** total, including **6,988** `entity_start_nonlocal` positions and **19,063** `factual_or_entity` positions):
 

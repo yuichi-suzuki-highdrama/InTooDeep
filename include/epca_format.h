@@ -13,6 +13,9 @@
 #define EPCA_TENSOR_COUNT 17u
 #define EPCA_TENSORS_P 19u
 #define EPCA_TENSORS_PR 28u
+#define EPCA_FORMAT_V32 "epca-ecphoric-v32-f32-le-row-major"
+#define EPCA_TENSORS_PRL 33u
+#define EPCA_TENSORS_PRL_ORDER 34u
 #define EPCA_PROMPT_BANK 1u
 
 // target_to_donor_lut.bin is a raw array, indexed by target token ID. Up to
@@ -84,7 +87,7 @@ typedef struct EpcaManifest {
     float tau_margin, delta_margin, alpha, folded_scale, rms_eps;
     uint32_t tap_layer;
     uint64_t lut_tag, table_tag;
-    // EPCAW031 (version 31) only. Zero padding in EPCAW001.
+    // EPCAW031 and EPCAW032. Zero padding in EPCAW001.
     uint16_t tap_1, tap_2;
     float rho_cap;
     uint32_t think_open, think_close;
@@ -102,8 +105,12 @@ typedef struct EpcaHeader {
     // suffixes query, sink and gate names with _P. Append U_K_tap_1,
     // U_K_tap_2 and optionally W_Q_R, gamma_Q_R, W_g_R, b_g_R,
     // pos_bias_R, sink_key_R, sink_bias_R, W_rho, b_rho.
-    EpcaTensor tensors[EPCA_TENSORS_PR];
-    uint8_t reserved[EPCA_HEADER_BYTES - 128 - EPCA_TENSORS_PR * 48];
+    // EPCAW032 (version 32) includes all 28 P+R descriptors (rho_cap
+    // may be zero), then gamma_K_L[1,J], W_V_L[J,J], gamma_V_L[1,J],
+    // b_L[1,8], lambda_L_logit[1,1] and optionally order_gate_L[1,6].
+    // Gate logits are site-major, then order 2,3,4. Apply sigmoid once.
+    EpcaTensor tensors[EPCA_TENSORS_PRL_ORDER];
+    uint8_t reserved[EPCA_HEADER_BYTES - 128 - EPCA_TENSORS_PRL_ORDER * 48];
 } EpcaHeader;
 
 #if defined(__cplusplus)

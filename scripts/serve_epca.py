@@ -1,7 +1,7 @@
 """Single-request, loopback-only Transformers endpoint for engram-graft eval.
 
 This intentionally implements just the non-streaming greedy chat subset.
-Each request starts with a fresh KV cache and episodic bank.
+Each request starts with fresh backbone KV. Optional EPCA reuse is single-user.
 """
 from __future__ import annotations
 
@@ -31,6 +31,8 @@ class Chat:
     def __init__(self, tokenizer, adapter, name="default"):
         self.tokenizer, self.adapter, self.name = tokenizer, adapter, name
         self.default_alpha = adapter.memory.meta["alpha"]
+        self.local_scale = adapter.memory.local_scale
+        self.prefix = None
 
     @torch.inference_mode()
     def __call__(self, request):
@@ -57,9 +59,13 @@ class Chat:
         if not ids or (context and len(ids) + limit > context):
             raise ValueError("empty prompt or request exceeds model context")
         x = torch.tensor([ids], device=model.get_input_embeddings().weight.device)
-        self.adapter.reset(alpha=alpha, shuffle=shuffle)
-        output = self.adapter.generate(x, attention_mask=torch.ones_like(x), do_sample=False,
+        scale = request.get("ds_engram_local_scale", request.get("local_scale", self.local_scale))
+        self.adapter.reset(alpha=alpha, shuffle=shuffle, local_scale=scale)
+        output = self.adapter.generate(x, epca_prefix=self.prefix, attention_mask=torch.ones_like(x), do_sample=False,
                                        num_beams=1, max_new_tokens=limit, return_dict_in_generate=False)
+        if self.adapter.memory.continuation_enabled and alpha:
+            self.adapter.flush_continuation()
+            self.prefix = self.adapter.snapshot()
         tokens = output[0, len(ids):].tolist()
         eos = model.generation_config.eos_token_id
         stop = bool(tokens) and tokens[-1] in (eos if isinstance(eos, list) else [eos])
@@ -112,6 +118,9 @@ def main():
     for path in ("target-model", "weights", "egm", "lut"):
         parser.add_argument("--" + path, required=True)
     parser.add_argument("--model", default="default", help="served model ID")
+    parser.add_argument("--local-scale", type=float, default=.5)
+    parser.add_argument("--continuation-enabled", action="store_true",
+                        help="reuse the last matching EPCA prefix (single user only)")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--port", type=int, default=8000)
     parser.add_argument("--trust-remote-code", action="store_true")
@@ -125,7 +134,8 @@ def main():
     model = AutoModelForCausalLM.from_pretrained(
         args.target_model, torch_dtype="auto", device_map=args.device, **options
     ).eval()
-    with attach(model, args.weights, args.egm, args.lut) as adapter:
+    with attach(model, args.weights, args.egm, args.lut, local_scale=args.local_scale,
+                continuation_enabled=args.continuation_enabled) as adapter:
         with server(Chat(tokenizer, adapter, args.model), args.port) as endpoint:
             print(f"Listening at http://127.0.0.1:{endpoint.server_port}/v1", flush=True)
             try:
