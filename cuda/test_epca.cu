@@ -1,0 +1,580 @@
+// Model-independent GPU tests. Exercise the actual exporter, reader and
+// training forward pass against the standalone inference kernels.
+#define EPCA_TEST
+#include "epca_train.cu"
+#include <chrono>
+
+namespace epca::tests {
+using namespace std;
+using namespace fit;
+constexpr int H = 128, V = 157, Special = 143, Width = 32, E = TableHeads * Width;
+float worst = 0;
+void close_enough(const vector<float> &a, const vector<float> &b, string name, float eps = 1e-4f) {
+    require(a.size() == b.size(), name + " length");
+    for (size_t i = 0; i < a.size(); ++i) {
+        float error = abs(a[i] - b[i]);
+        if (!(error < eps))
+            throw runtime_error(name + " index " + to_string(i) + " error=" + to_string(error));
+        worst = max(worst, error);
+    }
+}
+template <class T> void tap_test() {
+    constexpr int n = 9;
+    auto raw = normal(n, 4 * H, .8f).cpu();
+    vector<T> values(raw.begin(), raw.end());
+    Device<T> source(values);
+    M tap(n, H);
+    rt::mean4<<<n, 256>>>(source.p, tap.p, H);
+    auto after = source.cpu();
+    require(!memcmp(after.data(), values.data(), values.size() * sizeof(T)), "tap modified the residual");
+    auto result = tap.cpu();
+    for (int t = 0; t < n; ++t)
+        for (int j = 0; j < H; ++j) {
+            auto x = values.data() + t * 4 * H + j;
+            float want = .25f * (float(x[0]) + float(x[H]) + float(x[2 * H]) + float(x[3 * H]));
+            require(want == result[t * H + j], "mean4 value");
+        }
+}
+
+SubwordEntry entry(initializer_list<uint32_t> ids) {
+    SubwordEntry e{};
+    e.flags = ids.size() ? EPCA_COMPLETE_UTF8 : EPCA_BARRIER;
+    for (uint32_t id : ids) {
+        memcpy(e.ids + 3 * e.count, &id, 3);
+        ++e.count;
+    }
+    return e;
+}
+
+void test_suffix() {
+    // Whole characters may expand to several donor bytes. A target token
+    // containing an incomplete character blocks traversal into the past.
+    vector<SubwordEntry> lut{entry({}), entry({66051, 17}), entry({90000}), entry({31, 32, 33}),
+                             entry({7})};
+    vector<int> tokens{1, 0, 2, 1, 4, 3, 2, 1, 4, 2};
+    vector<int> parents{-1, 0, 0, 2, 1, 3};
+    int prefix = 4;
+    Device<int> ids(tokens), tree(parents);
+    Device<SubwordEntry> d(lut);
+    Device<Suffix> out(tokens.size());
+    build_suffixes<<<1, 32>>>(d.p, int(lut.size()), ids.p, 0, nullptr, int(tokens.size()), 2, out.p);
+    auto linear = out.cpu();
+    require(!linear[1].keep && linear[2].id[0] == 90000 && linear[2].id[1] == 2, "UTF-8 barrier");
+    require(linear[3].id[0] == 17 && linear[3].id[1] == 66051 && linear[3].id[2] == 90000 &&
+                linear[3].id[3] == 2,
+            "24-bit suffix order");
+    require(linear[5].id[0] == 33 && linear[5].id[3] == 7, "four-ID truncation");
+    build_suffixes<<<1, 32>>>(d.p, int(lut.size()), ids.p, prefix, tree.p, int(parents.size()), 2, out.p);
+    auto branches = out.cpu();
+    for (int node = 0; node < int(parents.size()); ++node) {
+        vector<int> path(tokens.begin(), tokens.begin() + prefix), tail;
+        for (int j = node; j >= 0; j = parents[j])
+            tail.push_back(tokens[prefix + j]);
+        path.insert(path.end(), tail.rbegin(), tail.rend());
+        Suffix expected = suffix(lut.data(), int(lut.size()), path.data(), int(path.size()) - 1, 2);
+        require(expected.keep == branches[node].keep && !memcmp(expected.id, branches[node].id, 16),
+                "tree suffix");
+    }
+    int invalid = -1;
+    require(!suffix(lut.data(), int(lut.size()), &invalid, 0, 2).keep, "invalid ID accepted");
+    cout << "PASS UTF-8 barrier, subword truncation, linear and speculative suffixes\n";
+}
+
+void test_gate() {
+    constexpr int n = 9;
+    vector<float> base(n * V, -9), margins{0, 1, 1.4f, 1.9f, 2.4f, 3, 5, 0, 0};
+    for (int t = 0; t < n; ++t) {
+        base[t * V + 1] = margins[t];
+        base[t * V + V - 1] = 0;
+        base[t * V + Special + 1] = -0.f;
+    }
+    base[7 * V + Special] = .25f; // special winner, short margin
+    base[8 * V + 2] = .1f;        // two leading entries in the same shard
+    for (int s : {1, 2, 4, 8}) {
+        M z(n, V, base), gate(n, 1);
+        rt::Profile cfg{};
+        int active = rt::open(z, s, Special, cfg, gate);
+        require(active == 5, "wrong number of open rows");
+        auto got = gate.cpu();
+        close_enough(got, {1, 1, 1, .5f, 0, 0, 0, 0, 1}, "margin ramp", 1e-6f);
+        M dh = constant(n, H, -1);
+        rt::scale_delta<<<blocks(dh.size()), 256>>>(dh.p, gate.p, dh.size(), H);
+        auto hidden = dh.cpu();
+        M delta = constant(n, V, 1);
+        rt::add_logits<<<blocks(z.size()), 256>>>(z.p, delta.p, gate.p, z.size(), V, Special);
+        auto after = z.cpu();
+        for (int i = 0; i < n * V; ++i) {
+            if (!got[i / V] || i % V >= Special)
+                require(bit_cast<uint32_t>(after[i]) == bit_cast<uint32_t>(base[i]),
+                        "protected logit changed");
+            else
+                require(after[i] == base[i] + 1, "normal logit untouched");
+        }
+        for (int i = 0; i < n * H; ++i)
+            if (!got[i / H])
+                require(bit_cast<uint32_t>(hidden[i]) == 0, "expected +0.0 delta");
+        require(rt::open(z, s, Special, {0.f}, gate) == 0, "disabled gate");
+        require(rt::open(z.view(4, V, 4 * V), s, Special, cfg, gate.view(4, 1)) == 0, "all closed gate");
+    }
+    require(!valid_shards(3) && !valid_shards(0), "invalid shards accepted");
+    cout << "PASS hard cutoff, ramp, ties, special columns, bit-exact abstention, shards 1/2/4/8\n";
+}
+
+struct Fixture {
+    fs::path dir = fs::temp_directory_path() /
+                   ("epca-test-" + to_string(chrono::steady_clock::now().time_since_epoch().count()));
+    EgmHeader header{};
+    vector<SubwordEntry> lut;
+    Fixture() {
+        require(fs::create_directory(dir), "create test directory");
+        for (int id = 0; id < V; ++id)
+            lut.push_back(id == 0 || id >= Special ? entry({})
+                                                   : entry({uint32_t(id + 9), uint32_t(66000 + id)}));
+        ofstream l(dir / "lut.bin", ios::binary);
+        l.write((const char *)lut.data(), lut.size() * 16);
+        l.close();
+        auto &h = header;
+        memcpy(h.magic, "EPCAEGM1", 8);
+        h.version = 1;
+        h.header_bytes = sizeof(h);
+        h.sites = 2;
+        h.heads = 24;
+        h.width = Width;
+        h.group_size = 32;
+        h.donor_base = EPCA_DONOR_BASE;
+        h.pad_id = 2;
+        h.layer_ids[0] = 1;
+        h.layer_ids[1] = 14;
+        uint64_t recipe[2][4] = {
+            {76632096046245ULL, 4839876093313ULL, 35959672319349ULL, 73987337458391ULL},
+            {67716810739261ULL, 51510806800915ULL, 30921347202721ULL, 82619226485591ULL}};
+        memcpy(h.multiplier, recipe, sizeof(recipe));
+        unsigned p = 17;
+        size_t rows[2]{};
+        for (int s = 0; s < 2; ++s)
+            for (auto &v : h.prime[s]) {
+                while (!prime(p))
+                    ++p;
+                rows[s] += v = p++;
+            }
+        size_t off = sizeof(h);
+        for (int s = 0; s < 2; ++s) {
+            h.data_offset[s] = off;
+            off += rows[s] * Width;
+        }
+        for (int s = 0; s < 2; ++s) {
+            h.scale_offset[s] = off;
+            off += rows[s];
+        }
+        vector<Byte> raw(off);
+        memcpy(raw.data(), &h, sizeof(h));
+        for (size_t i = sizeof(h); i < h.scale_offset[0]; ++i)
+            raw[i] = Byte(40 + rng() % 20 + 128 * (rng() % 2));
+        for (size_t i = h.scale_offset[0]; i < off; ++i)
+            raw[i] = Byte(125 + rng() % 4);
+        ofstream f(dir / "donor.egm", ios::binary);
+        f.write((const char *)raw.data(), raw.size());
+        f.close();
+    }
+    ~Fixture() {
+        error_code ec;
+        for (auto name : {"lut.bin", "donor.egm", "model.epca", "bad.epca"})
+            fs::remove(dir / name, ec);
+        fs::remove(dir, ec);
+    }
+};
+
+void test_hash(const Tables &t) {
+    // For each head, enumerate every residue and prove the rotation is
+    // bijective. The small fixture uses distinct primes for all 48 heads.
+    for (auto site : t.hash) {
+        for (int h = 0; h < 24; ++h) {
+            auto n = site.prime[h];
+            vector<bool> seen(n);
+            auto test = site;
+            test.mul[0] = 1;
+            for (uint32_t i = 0; i < n; ++i) {
+                Suffix x{{i, 0, 0, 0}, true};
+                auto old = test.row(x, h), rot = test.row(x, h, true);
+                require(old == test.offset[h] + i && old != rot && rot >= test.offset[h] &&
+                            rot < test.offset[h] + n && rot == test.row(x, h, true) &&
+                            !seen[rot - test.offset[h]],
+                        "derangement");
+                seen[rot - test.offset[h]] = true;
+            }
+        }
+    }
+    require(dequant(56, 127) == 1.f && dequant(0xb8, 128) == -2.f && dequant(1, 127) == 1.f / 512 &&
+                isnan(dequant(127, 127)) && isnan(dequant(0, 255)),
+            "E4M3FN/UE8M0");
+    cout << "PASS prime-head derangement, deterministic rows and FP8 scales\n";
+}
+
+M expand(const Tables &t, const Rows &rows, int site, bool shuffle) {
+    // Independent host hash, FP8 expansion and lane indexing. Compare both
+    // the fully resident and the out-of-core path to this result.
+    int n = int(rows.live.size());
+    const auto &h = t.h;
+    vector<float> ref(n * E);
+    size_t offset = 0;
+    for (int head = 0; head < TableHeads; ++head) {
+        uint64_t count = h.prime[site][head];
+        for (int i = 0; i < n; ++i)
+            if (rows.live[i]) {
+                uint64_t hash = 0;
+                for (int j = 0; j < 2 + head / 8; ++j)
+                    hash ^= h.multiplier[site][j] * rows.suffixes[i].id[j];
+                uint64_t r = hash % count;
+                if (shuffle)
+                    r = (r + 1 + (2654435769ULL * (1 + head / 8)) % (count - 1)) % count;
+                for (int j = 0; j < Width; ++j) {
+                    size_t ix = (r + offset) * Width + j;
+                    int byte = t.file.p[h.data_offset[site] + ix],
+                        exp = t.file.p[h.scale_offset[site] + ix / 32] - 127;
+                    ref[i * E + head * Width + j] =
+                        ldexpf(float(8 + (byte & 7)), exp + ((byte >> 3) & 15) - 10) *
+                        (byte & 128 ? -1 : 1);
+                }
+            }
+        offset += count;
+    }
+    Device<Byte> data(offset * Width, t.file.p + h.data_offset[site]),
+        scales(offset, t.file.p + h.scale_offset[site]);
+    Device<Suffix> suff(rows.suffixes);
+    M out(n, E);
+    lookup<<<dim3(n, 24), 64>>>(t.hash[site], data.p, scales.p, suff.p, Width, 0, 24, 0, shuffle, out.p);
+    require(ref == out.cpu(), "resident lookup");
+    require(ref == gather_table(t, rows, site, shuffle, 0, 24).cpu(), "paged lookup");
+    return out;
+}
+
+void freeze(rt::Weights w) {
+    constexpr int n = 67;
+    rt::Runtime r(w, n + 16, Special, 1, 1234);
+    r.begin();
+    M tap = normal(n, H, .5f);
+    rt::Projection p{normal(n, J, .6f), normal(n, J, .6f)};
+    vector<Byte> live(n, 1);
+    live[1] = 0;
+    Device<Byte> flags(live);
+    r.stage(n, tap, p, flags.p);
+    r.commit(n);
+    vector<int> ids(n);
+    iota(ids.begin(), ids.end(), 0);
+    auto saved = r.snapshot(ids);
+    require(saved.ids == ids && saved.keep == live, "invalid snapshot");
+    r.enter_decode();
+    for (float *t : {r.keys.p, r.values.p})
+        CU(cudaMemset(t + n * J, 255, 16 * J * 4));
+    CU(cudaMemset(r.keep.p + n, 1, 16));
+    M query = normal(4, H, .5f), one = constant(4, 1, 1);
+    r.stage(4, {}, {}, nullptr);
+    auto expected = r.query(query, one).cpu();
+    for (float x : expected)
+        require(isfinite(x), "decode read poisoned row");
+    r.commit(2);
+    require(r.written == n && r.committed == n + 2 && r.snapshot(ids).ids.size() == n, "frozen length");
+    for (auto plane : {r.keys, r.values})
+        for (float v : plane.view(16, J, n * J).cpu())
+            require(bit_cast<uint32_t>(v) == 0xffffffffu, "frozen row changed");
+    for (auto cfg : {rt::Profile{0}, rt::Profile{1, 2.4f, 1, true}}) {
+        r.begin(cfg);
+        require(!r.restore(saved, ids), "cache isolation");
+    }
+    r.begin({Boost});
+    auto changed = ids;
+    changed[50]++;
+    require(r.restore(saved, changed) == 50, "common prefix length");
+    r.begin({Boost});
+    require(r.restore(saved, ids) == n, "positive-alpha cache sharing");
+    require(r.snapshot(ids).keys == saved.keys && r.snapshot(ids).values == saved.values,
+            "snapshot contents");
+    r.enter_decode();
+    r.stage(4, {}, {}, nullptr);
+    require(r.query(query, one).cpu() == expected, "snapshot forward parity");
+    r.commit(0);
+    r.begin();
+    auto other = saved;
+    other.identity++;
+    require(!r.restore(other, ids), "wrong model identity");
+    cout << "PASS frozen prompt bank, poisoned decode rows, prefix rollback, sharing and isolation\n";
+}
+
+void test_session(const fs::path &root) {
+    Session s(root / "model.epca", root / "donor.egm", root / "lut.bin", 32, 2);
+    auto cfg = profile(s.settings());
+    cfg.prompt_bank = false;
+    vector<int> prompt{1, 4, 0, 8, 5}, candidates{11, 12, 13, 14, 15};
+    vector<int> parents{-1, 0, 0, 2, 1}, path{0, 2, 3};
+    auto x = normal(5, H, .7f), tap = normal(5, H, .4f), head = normal(V, H, .02f);
+    CU(cudaMemsetAsync(head.p + Special * H, 0, size_t(V - Special) * H * 4));
+    s.begin(cfg);
+    s.stage(prompt, tap);
+    s.commit(5);
+    auto prefix = s.snapshot();
+    s.enter_decode();
+    s.stage(candidates, tap, parents);
+    M logits = mm(x, head, false, true);
+    require(s.apply(logits, x, head) > 0, "empty session query");
+    bool rejected = false;
+    try {
+        s.commit(3, {0, 1, 3});
+    } catch (const exception &) {
+        rejected = true;
+    }
+    require(rejected && s.length() == 5, "accepted sibling path");
+    s.commit(3, path);
+    auto branch = s.snapshot();
+    require(branch.ids == vector<int>({1, 4, 0, 8, 5, 11, 13, 14}), "committed token history");
+    s.begin(cfg);
+    require(s.restore(prefix, prompt) == 5, "session restore");
+    s.enter_decode();
+    for (int slot : path) {
+        s.stage({candidates[slot]}, tap.view(1, H, slot * H));
+        M q = x.view(1, H, slot * H), z = mm(q, head, false, true);
+        s.apply(z, q, head);
+        close_enough(z.cpu(), logits.view(1, V, slot * V).cpu(), "file session tree parity");
+        s.commit(1);
+    }
+    auto linear = s.snapshot();
+    close_enough(branch.keys, linear.keys, "committed branch keys");
+    close_enough(branch.values, linear.values, "committed branch values");
+    s.begin({Boost});
+    require(s.restore(prefix, prompt) == 5, "session alpha sharing");
+    s.enter_decode();
+    require(!s.needs_tap(), "decode requested a frozen tap");
+    s.stage(candidates, {}, parents);
+    s.commit(0);
+    require(s.length() == 5 && s.snapshot().keys == prefix.keys, "speculative rollback");
+    s.begin({0});
+    require(!s.needs_tap() && !s.restore(prefix, prompt), "disabled prefix");
+    s.stage(prompt);
+    auto before = logits.cpu();
+    require(!s.apply(logits, x, head) && before == logits.cpu(), "disabled session modified logits");
+    s.commit(5);
+    s.begin({1, 2.4f, 1, true});
+    require(!s.restore(prefix, prompt), "shuffled prefix");
+    s.stage(prompt, tap);
+    s.commit(5);
+    require(prefix.keys != s.snapshot().keys, "shuffle did not derange the table");
+    Session other(root / "model.epca", root / "donor.egm", root / "lut.bin", 32);
+    require(!other.restore(prefix, prompt), "snapshot with no explicit model key escaped its session");
+    cout << "PASS file-backed CUDA session, branch validation, rollback and prefix ownership\n";
+}
+
+void parity(const Fixture &fixture, const Tables &t) {
+    constexpr int prompt = 72, nodes = 6, n = prompt + nodes;
+    vector<int> parents{-1, 0, 0, 2, 1, 3}, ids(n);
+    Device<int> tree(parents);
+    for (int i = 0; i < n; ++i)
+        ids[i] = (i % 11 == 3) ? 0 : i + 1;
+    auto rows = t.select(ids.data(), 0, n);
+    auto branch = t.select(ids.data(), prompt, nodes, 0, parents.data());
+    copy(branch.suffixes.begin(), branch.suffixes.end(), rows.suffixes.begin() + prompt);
+    copy(branch.live.begin(), branch.live.end(), rows.live.begin() + prompt);
+    Device<Byte> keep(rows.live);
+    Basis basis;
+    basis.C = normal(K, H, .04f);
+    basis.mean = normal(1, H, .1f);
+    basis.P = normal(H, J, .12f);
+    for (int s = 0; s < 2; ++s) {
+        basis.F[s] = normal(K, E, .025f);
+        basis.G[s] = normal(K / 2, E, .03f);
+    }
+    Model model(false, basis.P);
+    model.V2.x = normal(J, K, .045f);
+    model.Wg.x = normal(A, H, .03f);
+    model.bias.x = normal(A, Buckets, .25f);
+    model.sink.x = normal(A, B, .2f);
+    auto weights = export_weights(model, basis);
+    SequenceHeader seq{};
+    seq.hidden = H;
+    seq.vocab = V;
+    seq.special_base = Special;
+    seq.tap_layer = 13;
+    seq.target_base = 140;
+    seq.donor_base = t.h.donor_base;
+    seq.lut_tag = t.lut_tag;
+    seq.table_tag = t.table_tag;
+    auto meta = manifest(seq, E, 1);
+    auto path = fixture.dir / "model.epca";
+    save(path, meta, weights);
+    EpcaManifest m{};
+    auto w = load(path, m);
+    require(m.tau_margin == 2.4f && m.alpha == 1.f && m.delta_margin == 1.f && m.folded_scale == .15f,
+            "gate settings");
+    auto bad = fixture.dir / "bad.epca";
+    fs::copy_file(path, bad);
+    {
+        fstream f(bad, ios::in | ios::out | ios::binary);
+        f.seekp(128 + 32);
+        f.put(1);
+    }
+    bool rejected = false;
+    try {
+        load(bad, m);
+    } catch (const exception &) {
+        rejected = true;
+    }
+    require(rejected, "bad tensor offset accepted");
+    freeze(w);
+
+    M h = normal(n, H, .6f), tap = normal(n, H, .8f), head = normal(V, H, .03f);
+    M centered(n, H, tap.cpu());
+    center<<<blocks(centered.size()), 256>>>(centered.p, basis.mean.p, centered.size(), H);
+    for (bool control : {false, true}) {
+        Batch b;
+        b.n = n;
+        b.x = h;
+        b.ctx = mm(centered, basis.C, false, true);
+        b.real = {M(n, J), M(n, K)};
+        for (int s = 0; s < 2; ++s) {
+            auto e = expand(t, rows, s, control);
+            place(b.real.val, s * K, mm(e, basis.F[s], false, true));
+            place(b.real.key, s * K / 2, mm(e, basis.G[s], false, true));
+        }
+        b.y.resize(n);
+        for (int i = 0; i < n; ++i)
+            b.y[i].keep = float(rows.live[i]);
+        b.labels = upload(b.y);
+        auto train = model.forward(b, b.real);
+        auto ref = train.delta.cpu();
+        // Recompute each root-to-leaf path as an independent causal sequence.
+        auto slice = [](M x, const vector<int> &indices) {
+            M out(int(indices.size()), x.c);
+            for (int i = 0; i < out.r; ++i)
+                CU(cudaMemcpyAsync(out.p + i * x.c, x.p + indices[i] * x.c, x.c * 4,
+                                   cudaMemcpyDeviceToDevice));
+            return out;
+        };
+        for (int node = 0; node < nodes; ++node) {
+            vector<int> path_ids(prompt), tail;
+            iota(path_ids.begin(), path_ids.end(), 0);
+            for (int j = node; j >= 0; j = parents[j])
+                tail.push_back(prompt + j);
+            path_ids.insert(path_ids.end(), tail.rbegin(), tail.rend());
+            Batch a;
+            a.n = int(path_ids.size());
+            a.labels = slice(b.labels, path_ids);
+            a.x = slice(h, path_ids);
+            a.ctx = slice(b.ctx, path_ids);
+            a.real = {slice(b.real.val, path_ids), slice(b.real.key, path_ids)};
+            auto last = model.forward(a, a.real).delta.view(1, H, (a.n - 1) * H).cpu();
+            copy(last.begin(), last.end(), ref.begin() + (prompt + node) * H);
+        }
+        for (int shards : {1, 2, 4, 8}) {
+            Projector projector(w.f, w.wk, shards);
+            auto projected = projector.apply(t, rows, control);
+            rt::Runtime r(w, n, Special, shards);
+            r.begin({Daily, 2.4f, 1, control, false});
+            auto step = [&](int start, int len, const int *parents_dev) {
+                auto x = h.view(len, H, start * H);
+                r.stage(len, tap.view(len, H, start * H),
+                        {projected.values.view(len, J, start * J), projected.keys.view(len, J, start * J)},
+                        keep.p + start);
+                auto actual = r.query(x, constant(len, 1, 1), parents_dev).cpu();
+                vector<float> expected(ref.begin() + start * H, ref.begin() + (start + len) * H);
+                close_enough(actual, expected, "train/runtime hidden parity");
+                M base = mm(x, head, false, true);
+                auto z = base.cpu(), change = mm(M(len, H, expected), head, false, true).cpu();
+                for (int i = 0; i < len; ++i) {
+                    auto row = z.begin() + i * V;
+                    vector<int> pick(V);
+                    iota(pick.begin(), pick.end(), 0);
+                    partial_sort(pick.begin(), pick.begin() + 2, pick.end(),
+                                 [&](int a, int b) { return row[a] == row[b] ? a < b : row[a] > row[b]; });
+                    float g =
+                        pick[0] >= Special ? 0.f : clamp(2.4f - (row[pick[0]] - row[pick[1]]), 0.f, 1.f);
+                    for (int j = 0; j < Special; ++j)
+                        row[j] += g * change[i * V + j];
+                }
+                require(r.apply(base, x, head, parents_dev) > 0, "no active queries");
+                close_enough(base.cpu(), z, "full logits");
+            };
+            step(0, prompt, nullptr);
+            r.commit(prompt);
+            r.enter_decode();
+            step(prompt, nodes, tree.p);
+            close_enough(r.keys.cpu(), train.kn.cpu(), "normalized keys");
+            close_enough(r.values.cpu(), train.v.cpu(), "values");
+            r.commit(4, {0, 2, 3, 5});
+            close_enough(r.keys.view(1, J, (prompt + 3) * J).cpu(), train.kn.view(1, J, (n - 1) * J).cpu(),
+                         "tree commit");
+            r.begin({Daily, 2.4f, 1, control, false});
+            for (int i = 0; i < 9; ++i) {
+                step(i, 1, nullptr);
+                r.commit(1);
+            }
+        }
+    }
+    test_session(fixture.dir);
+    cout << "PASS trainer/runtime export, both controls, prefill, decode, tree, commit, max_abs=" << worst
+         << '\n';
+}
+
+void test_sink() {
+    constexpr int n = 70;
+    M k = constant(n, J, 0), v = constant(n, J, 1), q = constant(n, J, 0), zero = constant(1, n * J, 0);
+    vector<Byte> live(n, 1);
+    live[2] = 0;
+    Device<Byte> flags(live);
+    M gate = constant(n, 1, 1), mix(n, J);
+    rt::Attention f{q.p, gate.p, zero.p, zero.p, zero.p, zero.p, zero.p, mix.p};
+    rt::attend<<<n, 256>>>({k.p, v.p, flags.p}, f, n, 0, nullptr);
+    auto got = mix.cpu();
+    for (int i = 0; i < n; ++i)
+        for (int j = 0; j < J; ++j) {
+            int count = max(0, i + 1 - (j < J / 2 ? 2 : 0));
+            count -= count >= 3;
+            float want = .5f * count / (1.f + count);
+            require(abs(got[i * J + j] - want) < 1e-6f, "null sink denominator or causal mask");
+        }
+    for (int i = 0; i < 8; ++i)
+        require(bucket(i ? 1 << (i - 1) : 0) == i, "distance bucket");
+    require(bucket(5000) == 7, "distance saturation");
+    cout << "PASS null sink, nonlocal and full heads, logarithmic buckets\n";
+}
+
+void test_factorization() {
+    M a(2, 2, {4, 1, 1, 2}), b(2, 1, {3, -1});
+    auto sol = spd(chol(a), b).cpu();
+    close_enough({4.15f * sol[0] + sol[1], sol[0] + 2.15f * sol[1]}, {3, -1}, "ridge solve", 1e-5f);
+    M m = normal(13, 41, .25f);
+    auto [left, right] = randomized_svd(m, 19);
+    close_enough(mm(left, right).cpu(), m.cpu(), "low-rank padding", 1e-5f);
+    auto [l, r] = randomized_svd(m, 8);
+    auto reduced = mm(l, r).cpu(), orig = m.cpu();
+    double ss = 0, energy = 0;
+    for (size_t i = 0; i < orig.size(); ++i) {
+        ss += pow(double(reduced[i] - orig[i]), 2);
+        energy += double(orig[i]) * orig[i];
+    }
+    require(ss > 0 && ss < energy * .4, "truncated SVD");
+    cout << "PASS ridge and randomized SVD reconstruction\n";
+}
+} // namespace epca::tests
+
+int main() try {
+    using namespace epca;
+    using namespace epca::tests;
+    Context device;
+    BL(cusolverDnCreate(&fit::solver));
+    tap_test<float>();
+    tap_test<__nv_bfloat16>();
+    std::cout << "PASS read-only mean4, FP32 and BF16\n";
+    test_suffix();
+    test_gate();
+    test_sink();
+    test_factorization();
+    Fixture fixture;
+    Tables tables(fixture.dir / "donor.egm", fixture.dir / "lut.bin");
+    test_hash(tables);
+    parity(fixture, tables);
+    CU(cudaDeviceSynchronize());
+    BL(cusolverDnDestroy(fit::solver));
+    std::cout << "PASS all CUDA tests\n";
+    return 0;
+} catch (const std::exception &e) {
+    std::cerr << "test_epca: " << e.what() << '\n';
+    return 1;
+}

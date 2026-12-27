@@ -1,0 +1,3 @@
+{"id":"geo-1","domain":"geography","prompt":"Which river flows through Budapest? Reply with its name only.","expected":["Danube","The Danube","Duna"]}
+{"id":"art-1","domain":"art","prompt":"Who painted The Starry Night in 1889? Reply with the artist's name only.","expected_keywords":[["Vincent van Gogh","Van Gogh"]]}
+{"id":"cs-1","domain":"computer science","prompt":"スタックの取り出し順を表すものはどちらですか。A は FIFO、B は LIFO です。アルファベット 1 文字で答えてください。","expected":["B"]}

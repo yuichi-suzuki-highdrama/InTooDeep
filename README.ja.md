@@ -1,0 +1,457 @@
+# InTooDeep (engram-graft)
+
+[English](README.md) | [日本語](README.ja.md)
+
+**InTooDeep は、言語モデルが次のトークンを選ぶ直前に、別のモデルが持つ Engram 辞書を参照する仕組みです。**
+`engram-graft` コマンドを使って、辞書の抽出、トークナイザー間の対応付け、アダプターの学習、3 条件での評価を行えます。
+主要部分は Rust と CUDA で実装しました。
+学習済みのアダプターは、[Python ファイル 1 本](scripts/vllm_epca_hook.py)で PyTorch、Transformers、または eager 実行の vLLM ワーカーに取り付けられます。
+
+基準とした組み合わせでは、約 1,966 億パラメーターの $N$-gram 辞書を持つ **DeepSeek V4.1 Flash** をドナーとし、**Hy4.1 Flash** を移植先とします。
+両者はトークナイザー、隠れ状態の次元、固有の記憶層、混合エキスパート（MoE）のルーター構成が異なります。
+**EPCA v2.1** の正式名称は *Episodic Prompt + Local Engram Cross-Attention* です。
+両モデルの本体を固定し、外付けのアダプターだけを学習します。
+
+[ビルドとテスト](#ビルドとテスト) ／ [学習の準備と実行](#学習の準備と実行) ／ [アダプターの取り付け](#アダプターの取り付け) ／ [3 条件での評価](#3-条件での評価) ／ [基準実験の結果](#基準実験の結果)
+
+## 出力直前に辞書を参照する理由
+
+川の名前を含む質問を例に考えます。
+名前に対応するサブワードが現れるのは、質問を読み込む位置 $q$ です。
+回答を書き始める位置 $t$ では、直前のトークンが `<think>` の終了タグだけかもしれません。
+そこで直近の文字列だけを引いても、川の名前にはたどり着けません。
+
+ドナーのベクトルを中間層の残差に加える方式 $h'_\ell=h_\ell+\Delta h_\ell$ には、次の 3 つの難点があります。
+
+1. **位置を隔てた情報の伝達**。移植先は、外部から加わった信号を数十層にわたって位置 $q$ から $t$ まで運ぶようには学習していません。
+2. **固有の記憶層やルーターへの干渉**。正規化後のクエリが少し変わるだけで、固有の Engram ゲートの開き方や、後続の MoE が選ぶ上位 $K$ 個のエキスパートが変わり得ます。
+3. **確信度を判断する情報の不足**。中間層では最終出力の 1 位と 2 位の差が分からず、もともと正解できた問題を取りこぼす場合があります。
+
+EPCA は、中間層の入力を読み取り、ドナーの検索結果とともに本体の外にある記憶バンクへ保存します。
+最終層で正規化した隠れ状態から、このバンクを検索します。
+元の `lm_head` が出したロジットを確認してから、サンプリングの前に補正するかどうかを決めます。
+
+```mermaid
+flowchart LR
+    subgraph Target["移植先 LLM 本体（全 42 層＋固有 Engram を完全非改変で固定）"]
+        TokB["入力と生成のトークン x_{1..t}"] --> Tap["中間層の読み取り専用タップ h_{tap,q}"]
+        Tap --> FinalH["最終層 正規化出力 h_{final,t}"]
+        FinalH --> BaseLogits["本来のロジット z_t^base = W_lm_head · h_{final,t}"]
+    end
+    subgraph Donor["ドナー Engram（約 2,000 億パラメータ辞書 ＋ 学習済み W_V）"]
+        TokB --> LUT["UTF-8 文字境界 16B サブワード変換 LUT"]
+        LUT --> Hash["2/3/4-gram マルチヘッド辞書参照 e_q"]
+        Hash --> DeCol["ドナー W_V と共通語彙による射影"]
+    end
+    Tap --> Bank["外部エピソード記憶バンク {K_q, V_q}_{q <= t} ＋ 空シンク Ø"]
+    DeCol --> Bank
+    FinalH --> XAttn["距離バケット付き因果 Cross-Attention"]
+    Bank --> XAttn
+    BaseLogits --> Margin["マージンゲート M_t = z_(1) - z_(2) >= τ なら Δz_t = 0"]
+    XAttn --> Fuse["Δz_t = g_unc(M_t) · g_mem(t) · (W_lm_head · Δh_t)"]
+    Margin --> Fuse
+    BaseLogits --> Out["最終ロジット z_t = z_t^base + Δz_t"]
+    Fuse --> Out
+```
+
+### 入力トークンからロジット補正まで
+
+1. **UTF-8 の文字境界を守ります。** 移植先のトークン ID ごとに、ドナーの BPE で得た正規化 ID を末尾から最大 4 個、16 バイトの変換表（LUT）に収めます。
+   特殊トークン、途中で切れた文字、元のバイト列に戻せない符号化に出会うと、そこまでの履歴を切ります。
+   逐次生成での更新量は 1 トークン当たり $O(1)$ です。
+   木構造の投機デコードでは、確定済みの接頭辞と自分の祖先だけを参照するので、隣の枝の履歴は混ざりません。
+2. **ドナーの特徴を取り出します。** 新しい順に並べた ID に層ごとの奇数の乗数を掛け、排他的論理和を順に取ります。
+   2、3、4-gram の各結果について、8 個の素数でそれぞれ剰余を求めます。
+   選んだ FP8 の行を UE8M0 スケールで復元し、ドナーが学習済みの $W_V$ でハッシュ衝突の影響を抑えます。
+   シャッフル条件では各ヘッド内で参照行を一定量ずらし、必ず別の行を引きます。
+3. **共通語彙で出力空間を対応付けます。** 共通のバイト列に対応する出力行を、移植先の行列 $X$ とドナーの行列 $Y$ に並べます。
+   移植先の隠れ次元を $H$ とし、行列積を分割して集計した後、リッジ回帰の方程式をコレスキー分解で解きます。
+   $\Pi W_V$ にランダム化特異値分解を適用して値の射影を初期化し、キーの初期化にはドナーの `q_weight` と `k_weight` も使います。
+
+$$
+(X^\top X+\lambda I)\Pi = X^\top Y,\qquad
+\lambda=0.05\,\operatorname{tr}(X^\top X)/H .
+$$
+
+4. **記憶バンクを組み立てます。** 中間層から読み取った文脈とドナーのキーを組み合わせ、2 つの値の射影を残差付き MLP で調整します。
+   各ヘッドは現在位置までの有効な $(K_q,V_q)$ と、値がゼロの学習可能な空シンク $(k_\varnothing,0)$ を参照します。
+   距離に応じたバイアス、ヘッドごとのシグモイドゲート、空シンクによって、関連の薄い記憶の寄与を抑えます。
+5. **確信度の高い位置では補正を止めます。** 元のロジットの上位 2 件の差を $M_t$、特殊トークンの先頭 ID を $S$ とします。
+   マージンで補正を止めるゲート（Hard Conformal Base-Margin Gate）の式は次のとおりです。
+
+$$
+M_t = z^{\mathrm{base}}_{t,(1)} - z^{\mathrm{base}}_{t,(2)}, \quad
+g_t = \alpha\,\mathbf{1}[\arg\max z^{\mathrm{base}}_t < S]\,
+\operatorname{clip}\!\left(\frac{\tau-M_t}{\delta}, 0, 1\right).
+$$
+
+$$
+z_{t,i} = z^{\mathrm{base}}_{t,i} +
+\mathbf{1}[i < S]\,g_t\, (W_{\mathrm{lm\_head}}\Delta h_t)_i .
+$$
+
+ゲートが閉じた行ではアテンションによる読み出しを省き、元のロジットをビット単位で保持します。
+$i\ge S$ の列は常に保護します。
+この保証が及ぶのは、同じ接頭辞を与えたときの 1 ステップです。
+それより前に選ばれたトークンが変わると、それ以降の出力も変わり得ます。
+検証データで校正した閾値が、あらゆる入力分布で正答率を保証するわけではありません。
+
+## 基準構成と運用プロファイル
+
+| 項目 | 基準値 | 意味 |
+| --- | --- | --- |
+| 移植先の固有 Engram 基数 | **92,620** | 正規化後の最大 ID に 1 を加えた値をハッシュに使います。Hy4.1 の元の語彙数は 120,818 で、層 1、11、21、31 に約 635 億パラメーターの固有記憶があります。 |
+| ドナーの Engram 基数 | **99,092** | DeepSeek V4.1 Flash 1214 の層 1 と 14 で、2/3/4-gram を計 48 ヘッドで引きます。E4M3FN の 32 要素ごとに UE8M0 スケールが 1 個あり、学習済みの $W_V$ を使います。 |
+| 文脈の読み取り位置 | **層番号 13 の入口**（0 起算） | 4 本の iHC ストリームを別のバッファー上で FP32 平均（`mean4`）します。1 本にも対応します。基準実験の `alpha=0` では 214/214 件でビット単位の一致を確認しました。 |
+| アテンション | 8 ヘッド × 64 次元、$J=512$、値 MLP は $K=256$ | 4 ヘッドは $t-q\ge2$、残りは $t-q\ge0$ を対象とします。距離区間の下限は 0、1、2、4、8、16、32、64 で、各ヘッドに空シンクがあります。 |
+| `tau_margin` | **2.40** | $M_t\ge2.40$ で補正は厳密に `0.0` です。1 位が特殊トークンのときも閉じます。 |
+| `delta_margin` | **1.00** | $M_t\le1.40$ で最大となり、2.40 まで線形に減衰します。基準構成の特殊トークンは ID 120,000 以上です。 |
+| `prompt_bank` | `true` | 現在のターンの生成中はバンクへの書き込みを止めます。前の応答を次のプロンプトに含めると、その時点でバンクに入ります。 |
+| サンプリングと思考 | `temperature=0.9`、`top_p=1.0`、`reasoning_effort="high"` | 対話時の基準設定です。記憶の強度とは独立しており、評価では明示的に `temperature=0` にします。 |
+
+`W_out` には基準倍率 **0.15** が 1 回だけ織り込まれています。
+表の最大倍率はゲートが全開のときの係数で、ロジットの絶対値に対する上限は設けていません。
+
+| 用途 | API での指定 | `alpha` | 最大倍率 | 接頭辞の KV キャッシュと記憶バンク |
+| --- | --- | ---: | ---: | --- |
+| 日常利用 | 初期設定で `ds_engram_alpha` を省略 | 1.0 | **0.15** | 実辞書のキャッシュを共有 |
+| 知識の想起を強化 | `"ds_engram_alpha": 3.333333` | 3.333333 | **約 0.50** | 日常利用と同じ接頭辞をバンクごと再利用 |
+| 純正対照（Base） | `"ds_engram": false` または `"ds_engram_alpha": 0` | 0.0 | 0.00 | 無効時専用に分離 |
+| シャッフル対照 | `"ds_engram_shuffle": true` | 1.0 または 3.333333 | 0.15 または約 0.50 | 参照行を置換した辞書専用に分離 |
+
+基準実験の推論環境では、日常利用と想起強化の間で切り替えた際、プロンプトの **1,567 トークン中 1,564 トークン**を再利用しました。
+複数ターンでの再利用率は 90% を超え、配置と計算は 16/16、JSON とツールと画像は 14/14 で、事実想起の検証では 97 問中の正解が 94 問から 95 問に増えました。
+これらは、その推論環境での測定値です。
+KV キャッシュの再利用は推論エンジンが管理します。
+同梱のローカルサーバーはリクエストごとに初期化し、`ds_engram=false` と正の強度を同時に指定した場合は HTTP 400 を返します。
+
+## ビルドとテスト
+
+64 ビットのリトルエンディアン環境で、Rust 1.88 以上、Cargo、C/C++ コンパイラーを用意します。
+Rust のテスト、辞書の抽出、語彙の対応付け、HTTP クライアントは CUDA や Python がなくても使えます。
+学習と CUDA テストには CUDA 対応 GPU と、その GPU で使える CUDA Toolkit 12.4 以上（`nvcc`、cuBLAS、cuSOLVER）が必要です。
+テストに使う小さな入力は実行時に生成します。
+
+```bash
+git clone https://github.com/yuichi-suzuki-highdrama/InTooDeep
+cd InTooDeep
+cargo test
+cargo build --release
+```
+
+Linux では GNU Make と CUDA がサポートする C++20 コンパイラーを使います。
+
+```bash
+make -C cuda -j
+make -C cuda check
+```
+
+Windows では MSVC x64 C++ ビルドツールを導入し、PowerShell から次のコマンドを実行します。
+スクリプトがコンパイラーを探し、2 本の実行ファイルをビルドしてテストします。
+
+```powershell
+.\cuda\build_windows.cmd
+```
+
+どちらも既定では `-arch=native` を使います。
+対象の GPU アーキテクチャを明示する場合は `ARCH` を指定してください。
+CUDA テストでは、倍精度の損失を使う有限差分勾配検査、全語彙での校正、読み取り前後の入力の一致、逐次生成と投機デコードの接尾辞、シャッフル、ゲートと特殊トークンの保護、接頭辞の復元、バンクの固定、分割実行、学習時と推論時の順伝播の一致を確認します。
+
+### Python との結合テスト（任意）
+
+Python 3.10 以上の環境で、使用するプラットフォームに合った PyTorch を用意します。
+フックには NumPy と PyTorch が必要です。
+モデルからの状態取得とサンプルサーバーでは Transformers、Accelerate、safetensors も使います。
+
+```bash
+python -m pip install numpy torch transformers accelerate safetensors
+```
+
+Rust のリリースビルドと CUDA のビルドが終わったら、リポジトリのルートで実行します。
+
+```bash
+python -m py_compile scripts/vllm_epca_hook.py
+python tests/pipeline.py
+python tests/transformers_smoke.py
+```
+
+[一連の処理を通すテスト](tests/pipeline.py)では、索引付きの分割ファイルと単一ファイルの両形式で、結合した FP8 射影と単独の FP16 射影をそれぞれ読み込み、小さなアダプターを学習します。
+実辞書とシャッフル辞書で校正の全 64 設定を PyTorch の計算結果と照合し、フックの取り付けと解除も検査します。
+[Transformers のテスト](tests/transformers_smoke.py)では、ランダムに初期化した小型 Llama をローカルに保存し、状態取得と生成を検証してから、ループバック経由で評価します。
+どちらのテストもモデルをダウンロードしません。
+
+## 学習の準備と実行
+
+以下は Bash 用です。
+Windows では実行ファイルのパスに `.exe` を付け、PowerShell を使う場合は行末のバックスラッシュを外して 1 行につなぎます。
+`/path/to/target-model` と `/path/to/donor-model` はローカルの Hugging Face チェックポイントのディレクトリに置き換えます。
+`config.json`、`tokenizer.json`、すべての safetensors ファイル、分割時の索引を用意します。
+Python で状態を取得するには、移植先を Transformers で読み込むための設定も必要です。
+
+### 1. ドナーの辞書を抽出し、語彙を対応付ける
+
+```bash
+./target/release/engram-graft extract \
+  --donor-safetensors /path/to/donor-model \
+  --out-dir ./work/donor_engram
+
+./target/release/engram-graft bridge \
+  --target-model /path/to/target-model \
+  --donor-model /path/to/donor-model \
+  --out-dir ./work/bridge
+```
+
+- [`extract`](src/extract.rs) はディレクトリ、索引 JSON、単一の safetensors ファイルを受け付けます。
+  ヘッダーを直接読み、必要なバイト範囲を順次コピーします。
+  対象の 2 層には `layers.<n>.engram.embed.weight` とスケール、結合した `wkv.weight` または単独の `W_V`、`q_weight`、`k_weight` が必要です。
+  モデル名の接頭辞や一般的な別名にも対応します。
+  ドナーの出力行列には `head.weight` または `lm_head.weight` を使います。
+  基準構成では抽出後の辞書だけでディスクを **約 203 GB** 使用します。
+  チェックポイント、射影行列、出力行列、系列キャッシュの分も確保してください。
+- [`bridge`](src/bridge.rs) はディレクトリまたは個別の `tokenizer.json` を受け付けます。
+  移植先の `engram_layer.lookup_table` があればそこから基数を求め、なければトークナイザーの正規化結果を使います。
+  基準構成の語彙サイズを検査するほか、`--target-base 92620 --donor-base 99092` で期待値を明示できます。
+  固有の対応表を確認するには、移植先のチェックポイント一式を指定します。
+  汎用名とモデル別名の LUT は同じ内容です。
+  アンカーには出力行列の元の ID を保存し、ハッシュにはドナーの正規化 ID を使います。
+- 基準構成のドナーは各層 24 ヘッドで、1 ヘッドが 256 次元です。
+  ヘッド幅が 32 の倍数で、素数列とレイアウトが対応していれば、小規模なチェックポイントにも使えます。
+  CPU 側で `donor.egm` をメモリーマップし、選択した行だけを CUDA 側で処理します。
+  ページの読み込みが頻発する環境では、ストレージの速度が処理時間を左右します。
+
+### 2. 系列の状態を保存し、学習と校正を行う
+
+```bash
+./target/release/engram-graft dump \
+  --target-model /path/to/target-model \
+  --donor-engram ./work/donor_engram \
+  --bridge ./work/bridge \
+  --corpus ./data/train_sequences.jsonl \
+  --out-dir ./work/seq_cache
+
+./target/release/engram-graft train \
+  --exe ./cuda/epca_train \
+  --cache ./work/seq_cache \
+  --bridge ./work/bridge \
+  --out ./work/epca_v21.epca
+
+./target/release/engram-graft calibrate \
+  --cache ./work/seq_cache/val \
+  --weights ./work/epca_v21.epca \
+  --max-loss-rate 0.002
+```
+
+[`data/train_sequences.jsonl`](data/train_sequences.jsonl) は書式を示すための小さなサンプルです。
+実際の学習には、用途を代表する文書を用意し、学習用と検証用で文書が重複しないようにします。
+
+- 1 行に連続する 1 系列を収め、`split` に `train` または `val` を指定し、`text` または `input_ids` を付けます。
+  両方の分割に文書が必要です。
+  系列長は $2\le L\le4097$ トークンで、任意の `weights` は非負のクロスエントロピー重み $L-1$ 個です。
+  `prompt_len` を指定すると、その長さまでバンクを構築して固定します。
+  0 または省略時は、教師強制の各位置までの履歴を参照します。
+- `dump` は移植先を評価モードで実行し、次のトークンを予測する各位置で、中間層の入力と出力行列の直前の状態を保存します。
+  別のモデルに合わせる場合は `--tap-layer` と `--special-base` を指定します。
+  `--device` の既定値は `auto` です。
+  `--trust-remote-code` はモデルのコードを確認したうえで有効にしてください。
+  Python を使わずに取り込む場合は `--states` を付け、各行に `input_ids`、`tap`、`final_h` を用意します。
+  各行列は幅 $H$ で $L-1$ 行です。末尾に未使用の 1 行があってもかまいません。
+- `train` は固定した出力行列で全語彙のクロスエントロピーを計算し、元の予測が正解だった位置を KL ダイバージェンスとヒンジ損失で保護します。
+  シャッフル辞書では KL ダイバージェンス、残差の大きさ、不要な記憶の利用にペナルティーを課します。
+  勾配をクリップし、AdamW でアダプターだけを更新します。
+  既定値は 24 エポック、`--lr 0.0003`、`--kl-retain 2.5`、`--kl-shuf 1.5` です。
+  学習時には滑らかなゲートを使い、校正と推論では閾値で閉じるゲートに切り替えます。
+- `calibrate` は $(\tau,\alpha)$ の 63 通りと無効条件を調べます。
+  既定では、元のモデルが正解した次トークン予測のうち、失ってよい割合は 0.2% までです。
+  平均負の対数尤度は、実辞書では増加を認めず、シャッフル辞書では 0.002 までの増加を認めます。
+  両対照に対する改善を評価し、`alpha=0` を採用することもあります。
+  結果は `work/epca_v21.epca.calibration.json` に保存します。
+  `--out ./work/calibrated.epca` を付けると、採用値を既定にした別のファイルを出力します。
+  以下の例では元のプロファイルを使います。
+
+`train` と `calibrate` は `--shards` に `1`（既定）、`2`、`4`、`8` を指定できます。
+ドナーの射影行列を列方向に分割し、見えている GPU に順番に割り当てます。
+部分射影をホスト経由で先頭の GPU に集めて加算し、全語彙の出力行列とオプティマイザーは先頭の GPU に置きます。
+GPU が 1 台でも全分割数を試せます。
+状態取得時には指定したデバイス構成に移植先モデルが収まり、学習時には先頭の GPU に出力行列と作業領域が収まる必要があります。
+
+### ファイル形式と互換性
+
+[`include/epca_format.h`](include/epca_format.h) に C と C++ で共用できるリトルエンディアンの形式を定義しています。
+
+| ファイル | 内容 |
+| --- | --- |
+| `donor_engram/donor.egm` | 素数、乗数、オフセットを含む `EPCAEGM1` ヘッダーの後に、FP8 の表 2 面と UE8M0 の表 2 面が続きます。 |
+| `donor_engram/{lm_head,wkv0,wkv1,q0,q1,k0,k1}.bin` | 初期化用に固定した `EPCAMAT1` 行列です。 |
+| `bridge/target_to_donor_lut.bin` または `bridge/hy41_to_ds1214_lut.bin` | 16 バイトの `SubwordEntry` の配列で、1 要素に 24 ビットの ID を最大 4 個格納します。 |
+| `bridge/anchors.bin` | `EPCAANC1` 形式で、移植先とドナーの元の ID を対にします。学習側は `HY41ANC1` も読み込めます。 |
+| `seq_cache/` | `target_head.bin`、`cache.json` と、`sequences.bin` および `val/sequences.bin` 内の `EPCASEQ1` 形式の文書です。 |
+| `*.epca` | `EPCAW001` 形式です。4 KiB のマニフェストに次元、プロファイル、照合タグ、17 個のテンソルの記述を収め、その後に行優先の FP32 テンソルが続きます。 |
+
+ドナー辞書、LUT、アダプターは対応する組み合わせで保管してください。
+照合タグの対象は LUT と辞書のヘッダーです。
+ファイルの組み合わせの誤りを検出するためのもので、モデルの全データを検証する機能はありません。
+
+## アダプターの取り付け
+
+### CUDA
+
+[`cuda/epca_io.cuh`](cuda/epca_io.cuh) の `epca::Session` を使うと、ファイルを直接読み込んで推論エンジンに組み込めます。
+次の抜粋は、プロンプトの ID をベクトルで渡し、中間層の入力、元のロジット、最終隠れ状態、出力行列を行優先の FP32 デバイス行列（`epca::M`）で渡す例です。
+デバイスのコンテキストは行列の確保前に作成します。
+
+```cpp
+#include "cuda/epca_io.cuh"
+
+epca::Context device;
+epca::Session session("work/epca_v21.epca", "work/donor_engram/donor.egm",
+                      "work/bridge/target_to_donor_lut.bin", 4096);
+session.stage(prompt_ids, tap);
+session.apply(base_logits, final_h, lm_head);
+session.commit(int(prompt_ids.size()));
+auto prefix = session.snapshot();
+session.enter_decode();
+```
+
+分割数はコンストラクターの第 5 引数に指定できます。
+セッションがファイルの照合タグを検査し、確定した ID とバンクを同期させ、対象のロジットだけをその場で補正します。
+既定のプロンプト固定モードでは、生成中に `session.needs_tap()` が偽になり、`stage(new_ids)` はドナーを読みません。
+投機デコードでは親を子より前に並べ、根の親を `-1` として `stage(ids, tap, parents)` に渡し、採用するスロットの順に `commit(count, path)` で確定します。
+`commit(0)` で候補をすべて取り消せます。
+新しいリクエストでは `begin(profile)` と `restore(prefix, prompt_ids)` を使います。
+既定ではスナップショットを作成したセッションだけが復元できます。
+
+### PyTorch、Transformers、vLLM
+
+[`scripts/vllm_epca_hook.py`](scripts/vllm_epca_hook.py) は、学習後であれば CUDA 実行ファイルなしで使えます。
+全語彙を出力する浮動小数点の密な線形層 `lm_head` を持つ因果言語モデルを eager モードで使います。
+次の例では読み込み済みの `model` と、埋め込み層と同じデバイス上にあるパディングなしの `input_ids`（形状 `[1, length]`）を使います。
+
+```python
+from scripts.vllm_epca_hook import attach
+
+paths = ("work/epca_v21.epca", "work/donor_engram/donor.egm",
+         "work/bridge/target_to_donor_lut.bin")
+with attach(model.eval(), *paths, alpha=1.0, shuffle=False,
+            tau_margin=2.40, delta_margin=1.00) as adapter:
+    tokens = adapter.generate(input_ids, max_new_tokens=64, do_sample=False)
+    adapter.reset(alpha=3.333333)
+    boosted = adapter.generate(input_ids, max_new_tokens=64, do_sample=False)
+```
+
+中間層の forward フック 1 個で入力をコピーし、出力層の pre-hook 1 個で記憶バンクを準備します。
+取り外し可能なラッパーが元のロジットを読み、サンプリング前に補正を適用します。
+プロファイルの引数を省くと、マニフェストの既定値を使います。
+`adapter.generate` は Transformers の KV キャッシュを使い、呼び出すたびに 1 系列の生成を最初から始めます。
+PyTorch でループを書く場合は、プロンプトに `adapter(input_ids, use_cache=True)` を使い、続きは `adapter(new_ids, decode=True, past_key_values=kv, use_cache=True)` で 1 ステップずつ進めます。
+リクエストの切り替え時にはリセットします。
+
+**vLLM の eager 実行**では、モデルを保持しているワーカー内に組み込みます。
+`compute_logits` を直接呼び出すワーカーでは、`attach_vllm` がその呼び出しを包みます。
+同じ `paths` を渡し、ワーカーの処理に合わせて次の順で呼び出します。
+
+```python
+from scripts.vllm_epca_hook import attach_vllm
+
+adapter = attach_vllm(worker_model, *paths, alpha=1.0)
+adapter.feed(prompt_ids)
+hidden = worker_model(input_ids=prompt_ids, positions=positions)
+logits = worker_model.compute_logits(hidden[-1:])
+adapter.remove()
+```
+
+続けて生成する場合は、生成終了までアダプターを取り付けたままにし、各 forward の前に `feed(new_ids, decode=True)` を呼びます。
+末尾以外の位置を選んで出力する場合は、`feed` の `positions=...` に絶対位置を指定します。
+プロンプトの一部を処理した段階でロジットを計算しない場合は、本体の forward 後に `adapter.finish_prefill()` を呼びます。
+独自のモジュール配置には `tap_module`、`head_module`、読み取り専用の `tap_input(args, kwargs)` を指定できます。
+同梱のフックが扱うのはパディングなしの 1 系列と、分割されていない出力行列です。
+バッチ処理、グラフ再生、テンソル並列のロジット、モデル固有の出力変換、サーバー側の振り分けには推論エンジンへの組み込みが必要です。
+
+接頭辞を共有するには、プロンプト処理後に `snap = adapter.snapshot()` で保存します。
+`adapter.reset(prefix=snap, reuse=n, alpha=3.333333)` で復元し、続きだけを渡します。
+呼び出し側で先頭 $n$ 個のトークン ID の一致を確かめ、本体の KV キャッシュも同じ位置まで復元し、キャッシュキーに `adapter.memory.namespace` を含めます。
+実辞書のスナップショットは、別のアダプター、シャッフル条件、無効条件では復元できません。
+
+## 3 条件での評価
+
+`ds_engram`、`ds_engram_alpha`、`ds_engram_shuffle` を処理するエンドポイントを使います。
+一般の OpenAI 互換サーバーでは、この 3 項目が拒否または無視される場合があります。
+Transformers のチャットテンプレートを使って 1 件ずつ貪欲法でテキストを生成するには、まず端末を 1 つ開いて[サンプルサーバー](scripts/serve_epca.py)を起動します。
+
+```bash
+python scripts/serve_epca.py \
+  --target-model /path/to/target-model \
+  --weights ./work/epca_v21.epca \
+  --egm ./work/donor_engram/donor.egm \
+  --lut ./work/bridge/target_to_donor_lut.bin
+```
+
+別の端末で、同じ問題を純正、シャッフル辞書、実辞書の順に実行します。
+辞書を有効にする 2 条件では同じ正の強度を使います。
+
+```bash
+./target/release/engram-graft eval --url http://127.0.0.1:8000 --suite ./bench/public_3suite.jsonl --alpha 0.0 --out ./results/base.json
+./target/release/engram-graft eval --url http://127.0.0.1:8000 --suite ./bench/public_3suite.jsonl --alpha 3.333333 --shuffle --out ./results/shuffled.json
+./target/release/engram-graft eval --url http://127.0.0.1:8000 --suite ./bench/public_3suite.jsonl --alpha 3.333333 --out ./results/epca.json
+./target/release/engram-graft compare ./results/base.json ./results/shuffled.json ./results/epca.json
+```
+
+[`bench/public_3suite.jsonl`](bench/public_3suite.jsonl) には書式の例として 3 問を収録しました。
+基準実験に使った問題一式は含まれていません。
+各行に一意の `id` と、`prompt` または `request.messages` を用意します。
+`expected` が文字列なら前後の空白を除いて完全一致で判定し、配列なら正規化後にいずれかと一致すれば正解です。
+`expected_keywords` は全グループの一致を求め、グループ内の候補はどれか 1 つが一致すれば足ります。
+`forbidden_chars` で混入を検出する文字列を指定できます。
+ツール呼び出しを評価する場合は、対応するサーバーが必要です。
+
+`eval` は温度を 0、top-p を 1、最初の乱数シードを 1214 に固定し、問題ごとにシードを 1 ずつ増やします。
+必要に応じて `--model`、`--max-tokens`、`--seed`、`--timeout`、`--effort omit` を指定します。
+Bearer トークンが必要な場合は環境変数 `EPCA_API_KEY` に設定します。
+思考強度を反映できるかどうかはサーバーとチャットテンプレートによります。
+
+`eval` は `<think>…</think>` または `reasoning_content` と表示用回答を分け、完了、上限による途中終了、異なる文字体系の混入の疑い、応答時間、取得できたトークン数を記録します。
+途中で切れた回答に正解が含まれていても、完了した正解には数えません。
+`compare` は問題と生成設定の対応を確認し、勝ち、負け、引き分けを集計します。
+完了かつ正解という判定が異なった問題を対象に、二項分布による正確な両側符号検定を行います。
+結果ファイルにはプロンプトと生成文が含まれるため、共有前に内容を確認してください。
+
+## 基準実験の結果
+
+以下は、上記の 2 モデルを組み合わせた **EPCA v2.1 の当初の実験で報告された値**です。
+正答率は各実験で対象とした問題に限った値です。
+同梱した小規模テストの目的は実装の検証であり、サンプルの 3 問からこの表の成績を再現することはできません。
+
+| ベンチマーク | モード | 移植前（純正） | シャッフル辞書 | 移植後（EPCA v2.1） | 観測された変化 |
+| --- | --- | ---: | ---: | ---: | --- |
+| OpenAI SimpleQA | 思考あり | 50.0% | 50.0%（±0.0 pt） | **58.3%（+8.3 pt）** | 年月日や固有名詞の正解が増加 |
+| PopQA + SimpleQA + MMLU-ProX-JA | 思考あり | 58.3% | 55.6%（−2.8 pt） | **61.1%** | 純正比 +2.8 pt、シャッフル比 +5.6 pt |
+| 美術、映画、地理の希少知識（`novel45_think`） | 思考あり | 46.7% | 46.7%（±0.0 pt） | **53.3%（+6.7 pt）** | *Guareña River* や映画 *Landscape with Invisible Hand* などを完答 |
+| GPQA 形式 + MATH-500、82 問 | 思考あり | 100.0%（82/82） | 98.8%（81/82） | **100.0%（82/82）** | 純正と実辞書で 82 問すべて正解 |
+| GPQA、MMLU-Pro、実装の層別テスト、60 問 | 思考あり | 98.3%（途中終了 1 件） | 96.7% | **98.3%（途中終了 0 件）** | GPQA の思考トークン −6.5%、MMLU-Pro の応答時間 −9.0%、実装 10/10 |
+| 未学習の事実想起テスト、盲検 34 問 | 即答 / 思考あり | 97.1% / 595 トークン | 97.1% / — | **100.0%（34/34）/ 554 トークン** | 思考トークン数の中央値 −6.9% |
+| 希少固有名詞の想起（`novel90`） | 直接想起 | 25.6%（23/90） | 23.3%（21/90） | **30.0%（27/90）** | 純正比 +4.4 pt、シャッフル比 +6.7 pt |
+
+**生成速度**について、基準実験の推論エンジンでは、実際のリクエストで候補行の約 72〜78% が補正を省略し、純正の **約 98〜100%** の速度を維持しました。
+投機デコードの検証と接頭辞の再利用を併用し、構造化出力で毎秒 240 トークン超、思考モードでの連続生成で毎秒 106〜134 トークンと報告されています。
+速度はハードウェア、キャッシュの状態、移植先のモデル、推論エンジンに左右されます。
+Python のフックでは、読みやすさと計算結果の一致を優先しています。
+
+## 現在の限界と今後の拡張
+
+静的な辞書が提供できる情報は、ドナーが $N$-gram として持っている範囲に限られます。
+たとえば、辞書に含まれない新しい API の知識には改善が見込めない場合があります。
+曖昧な一致でゲートが開くと正答率が下がることもあるため、学習に使っていない問題で両方の対照と比較してください。
+記憶バンクを本体から分離した構造を生かし、今後は撮影技法、グラフィックデザイン、特定のコードベースの API など、分野ごとの記憶を追加する方法も検討できます。
+
+## 参考文献と関連プロジェクト
+
+- *Conditional Memory via Scalable Lookup: A New Axis of Sparsity for Large Language Models* ([arXiv:2601.07372](https://arxiv.org/abs/2601.07372))
+- *Trained Persistent Memory for Frozen Decoder-Only LLMs* ([arXiv:2603.22329](https://arxiv.org/abs/2603.22329))
+- *Deep Fusion Memory: Final-Layer Parametric Cross-Attention for Frozen LLMs* ([arXiv:2610.25100](https://arxiv.org/abs/2610.25100))
+- SeaKR and conformal logit-margin abstention ([arXiv:2406.19215](https://arxiv.org/abs/2406.19215), [arXiv:2405.01563](https://arxiv.org/abs/2405.01563))
+- [NemoSand](https://github.com/RNA4219/NemoSand) · [engram-glimmer](https://github.com/momonja/engram-glimmer)
+
+## ライセンス
+
+[MIT ライセンス](LICENSE)です。
+第三者のモデルの重みは同梱していません。
+各モデルの配布元のライセンスに従ってチェックポイントを取得してください。

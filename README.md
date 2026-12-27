@@ -1,0 +1,320 @@
+# InTooDeep (engram-graft)
+
+[English](README.md) | [日本語](README.ja.md)
+
+**InTooDeep lets a frozen language model look up an unrelated model’s Engram memory just before it chooses the next token.** The `engram-graft` CLI builds the tokenizer bridge, extracts the tables, trains the adapter and compares three evaluation arms. The core is Rust and CUDA. A [single Python file](scripts/vllm_epca_hook.py) can attach the result to a PyTorch model, Transformers decoder or eager vLLM worker.
+
+The reference pair is **DeepSeek V4.1 Flash** as donor (about 196.6 billion frozen $N$-gram parameters) and **Hy4.1 Flash** as target. Their tokenizers, hidden dimensions, native memory layers and mixture-of-experts (MoE) routers differ. **EPCA v2.1** stands for *Episodic Prompt + Local Engram Cross-Attention*. Both backbones stay frozen. Only the adapter learns.
+
+[Build and test](#build-and-test) · [Prepare and train](#prepare-and-train) · [Attach the adapter](#attach-the-adapter) · [Run a three-arm evaluation](#run-a-three-arm-evaluation) · [Reference results](#reference-results)
+
+## Why read memory at the output?
+
+Consider a question that names a river. The useful sequence of subwords appears in the prompt at position $q$. When the model writes the answer at position $t$, the most recent tokens may just close a `<think>` block. A local dictionary lookup at $t$ misses the name.
+
+Adding a projected donor vector to an early residual, $h'_\ell=h_\ell+\Delta h_\ell$, creates three problems.
+
+1. **Transport across positions.** The target never learned to carry that unfamiliar signal from $q$ to $t$ across dozens of layers.
+2. **Interference with native memory and routing.** A small change to a normalized query can affect the target’s own Engram gates or flip a later top-$K$ router decision.
+3. **Intervention without confidence information.** An early layer cannot see the final answer margin. A correction can displace a correct, confident prediction.
+
+EPCA reads an intermediate activation once and stores it alongside the donor lookup in a separate bank. The final normalized hidden state queries this bank. The unmodified `lm_head` produces the base logits first, so the gate can abstain before sampling.
+
+```mermaid
+flowchart LR
+    subgraph Target["Frozen Target LLM (All Backbone Layers & Native Memory Untouched)"]
+        TokB["Target Tokens x_{1..t}"] --> Tap["Mid-Layer Read-Only Context Tap h_{tap,q}"]
+        Tap --> FinalH["Final Normed Hidden State h_{final,t}"]
+        FinalH --> BaseLogits["Base Logits z_t^base = W_lm_head · h_{final,t}"]
+    end
+    subgraph Donor["Frozen Donor Engram (~200B N-gram Tables + Pretrained W_V)"]
+        TokB --> LUT["UTF-8 Character-Boundary 16B Subword LUT"]
+        LUT --> Hash["Multi-Head 2/3/4-gram Lookup e_q"]
+        Hash --> DeCol["Donor W_V and shared-vocabulary bridge"]
+    end
+    Tap --> Bank["External Episodic Memory Bank {K_q, V_q}_{q <= t} + Null Sink Ø"]
+    DeCol --> Bank
+    FinalH --> XAttn["Causal Cross-Attention + Distance-Bucket Bias"]
+    Bank --> XAttn
+    BaseLogits --> Margin["Hard Base-Margin Gate M_t = z_(1) - z_(2) >= τ => Δz_t = 0"]
+    XAttn --> Fuse["Δz_t = g_unc(M_t) · g_mem(t) · (W_lm_head · Δh_t)"]
+    Margin --> Fuse
+    BaseLogits --> Out["Final Logits z_t = z_t^base + Δz_t"]
+    Fuse --> Out
+```
+
+### From a target token to a logit correction
+
+1. **Preserve character boundaries.** Each target ID indexes a 16-byte entry containing the last four canonical donor BPE IDs at most. Special tokens, incomplete UTF-8 and lossy re-encodings reset the suffix. The streaming update takes $O(1)$ work per token. A speculative node reads only its ancestors and the committed prefix. Sibling branches cannot supply its suffix.
+2. **Recover the donor’s features.** For each site, multiply the newest-first suffix by the donor’s odd multipliers and cumulatively XOR the terms. Use the 2-, 3- and 4-gram results modulo eight different primes per order. Decode the selected FP8 rows with UE8M0 scales. The pretrained $W_V$ separates useful components of the hashed rows. The shuffled control applies a deterministic nonzero cyclic shift within each head, preserving table shapes and changing every row address.
+3. **Align the two unembeddings.** Let $X$ and $Y$ contain matching raw output rows from the target and donor, with target width $H$. Stream their sufficient statistics, solve the ridge system by Cholesky and initialize the value projection by randomized SVD of $\Pi W_V$. The key initialization also uses the donor’s `q_weight` and `k_weight`.
+
+$$
+(X^\top X+\lambda I)\Pi = X^\top Y,\qquad
+\lambda=0.05\,\operatorname{tr}(X^\top X)/H .
+$$
+
+4. **Build an episodic bank.** Combine the read-only context tap and projected donor keys. A residual value MLP refines the two value projections. Each head attends causally to live $(K_q,V_q)$ entries and a learned null sink $(k_\varnothing,0)$. Distance biases, per-head sigmoid gates and the sink let individual heads ignore irrelevant matches.
+5. **Abstain on confident steps.** With special-token cutoff $S$, compute the top-two margin on the **base** logits. The hard conformal base-margin gate uses the following rule.
+
+$$
+M_t = z^{\mathrm{base}}_{t,(1)} - z^{\mathrm{base}}_{t,(2)}, \quad
+g_t = \alpha\,\mathbf{1}[\arg\max z^{\mathrm{base}}_t < S]\,
+\operatorname{clip}\!\left(\frac{\tau-M_t}{\delta}, 0, 1\right).
+$$
+
+$$
+z_{t,i} = z^{\mathrm{base}}_{t,i} +
+\mathbf{1}[i < S]\,g_t\, (W_{\mathrm{lm\_head}}\Delta h_t)_i .
+$$
+
+Closed rows skip the attention read and keep the original logits bit for bit. Columns $i\ge S$ are always protected. This guarantee applies to a single step with the same prefix. An earlier change in the sampled history can still change subsequent predictions. The calibrated threshold is empirical and carries no distribution-free guarantee of task accuracy.
+
+## Reference configuration and profiles
+
+| Setting | Reference value | Meaning |
+| --- | --- | --- |
+| Target canonical Engram base | **92,620** | Maximum canonical ID plus one. Hy4.1 has 120,818 raw tokens and about 63.5B native memory parameters at layers 1, 11, 21 and 31. The native hash uses the canonical base. |
+| Donor canonical Engram base | **99,092** | DeepSeek V4.1 Flash 1214, layers 1 and 14, 48 prime heads across orders 2/3/4, E4M3FN tables with one UE8M0 scale per 32 values and pretrained $W_V$. |
+| Context tap | Layer **13** entry | FP32 `mean4` over four iHC streams on a separate buffer. A single stream can also be read. The reference run had 214/214 bit-identical checks at `alpha=0`. |
+| Geometry | 8 heads × 64, $J=512$, value MLP $K=256$ | Four nonlocal heads require $t-q\ge2$. Four allow $t-q\ge0$. Eight log-distance buckets start at 0, 1, 2, 4, 8, 16, 32 and 64. Each head has a null sink. |
+| `tau_margin` | **2.40** | At $M_t\ge2.40$ the correction is exactly `0.0`. A winning special token also closes the gate. |
+| `delta_margin` | **1.00** | Full strength at $M_t\le1.40$ with a linear ramp to zero. The reference special cutoff is 120,000. |
+| `prompt_bank` | `true` | Freeze bank writes during this turn’s decode. Earlier assistant turns enter the bank when included in the next prompt. |
+| Sampling and reasoning | `temperature=0.9`, `top_p=1.0`, `reasoning_effort="high"` | The reference interactive settings are independent of memory strength. The evaluator explicitly uses `temperature=0`. |
+
+`W_out` includes the base factor **0.15** exactly once. The scale below is the maximum nominal multiplier with the uncertainty gate open. It places no absolute bound on a logit.
+
+| Request profile | API field | `alpha` | Max scale | Prefix KV and episodic bank |
+| --- | --- | ---: | ---: | --- |
+| Daily default | Omit `ds_engram_alpha` with the original defaults | 1.0 | **0.15** | Shared real-table prefix |
+| Recall boost | `"ds_engram_alpha": 3.333333` | 3.333333 | **≈0.50** | Same prefix as daily, including the bank |
+| Base | `"ds_engram": false` or `"ds_engram_alpha": 0` | 0.0 | 0.00 | Isolated disabled namespace |
+| Shuffled control | `"ds_engram_shuffle": true` | 1.0 or 3.333333 | 0.15 or ≈0.50 | Isolated deranged-table namespace |
+
+The reference serving system reused **1,564 of 1,567** prompt tokens across daily and boost. It reported over 90% multi-turn reuse, 16/16 layout and math checks, 14/14 JSON, tool and vision checks, and a move from 94 to 95 correct out of 97 on a factual holdout. These figures describe that deployment. The host engine manages KV reuse. The included loopback server starts fresh for every request and rejects `ds_engram=false` combined with positive strength with HTTP 400.
+
+## Build and test
+
+Use a 64-bit little-endian host, Rust 1.88 or newer with Cargo, and a C/C++ compiler. Rust tests, extraction, bridging and the HTTP client work without CUDA or Python. For training and CUDA tests, use a CUDA GPU and a compatible CUDA 12.4+ toolkit with `nvcc`, cuBLAS and cuSOLVER. The test suites generate their own small inputs.
+
+```bash
+git clone https://github.com/yuichi-suzuki-highdrama/InTooDeep
+cd InTooDeep
+cargo test
+cargo build --release
+```
+
+On Linux, use GNU Make with a CUDA-compatible C++20 compiler.
+
+```bash
+make -C cuda -j
+make -C cuda check
+```
+
+On Windows, install the MSVC x64 C++ build tools and run this from PowerShell. The script locates the compiler, builds both executables and runs both checks.
+
+```powershell
+.\cuda\build_windows.cmd
+```
+
+Both builds default to `-arch=native`. Override `ARCH` if you need a specific GPU architecture. The CUDA checks include finite differences against a double-precision loss, full-vocabulary calibration, tap immutability, streaming and speculative suffixes, derangement, gate and special-token protection, prefix restoration, prompt freeze, sharding and training/runtime forward parity.
+
+### Optional Python integration tests
+
+Use an environment with Python 3.10+ and a PyTorch build for your platform. The hook needs NumPy and PyTorch. Model capture and the example server also use Transformers, Accelerate and safetensors.
+
+```bash
+python -m pip install numpy torch transformers accelerate safetensors
+```
+
+After the Rust release and CUDA builds, run these from the repository root.
+
+```bash
+python -m py_compile scripts/vllm_epca_hook.py
+python tests/pipeline.py
+python tests/transformers_smoke.py
+```
+
+[The pipeline test](tests/pipeline.py) generates both indexed and single-file checkpoints, tests fused FP8 and standalone FP16 projections, trains small adapters, checks all 64 calibration settings on real and shuffled rows against PyTorch, and exercises reversible hooks. [The Transformers test](tests/transformers_smoke.py) saves a randomly initialized local Llama, verifies state capture and generation, then evaluates it over loopback. Neither test downloads a model.
+
+## Prepare and train
+
+The commands below use Bash. On Windows, use the corresponding `.exe` paths and join continued lines when using PowerShell. Replace `/path/to/target-model` and `/path/to/donor-model` with local Hugging Face checkpoint directories. Include `config.json`, `tokenizer.json` and the complete safetensors files with their index if sharded. The target also needs its normal Transformers configuration for Python capture.
+
+### 1. Extract the donor and build the tokenizer bridge
+
+```bash
+./target/release/engram-graft extract \
+  --donor-safetensors /path/to/donor-model \
+  --out-dir ./work/donor_engram
+
+./target/release/engram-graft bridge \
+  --target-model /path/to/target-model \
+  --donor-model /path/to/donor-model \
+  --out-dir ./work/bridge
+```
+
+- [`extract`](src/extract.rs) reads the safetensors headers directly and streams the selected byte ranges. It accepts a directory, an index JSON or a single safetensors file. The two sites need `layers.<n>.engram.embed.weight`, its scale plane, a fused `wkv.weight` or separate `W_V`, `q_weight` and `k_weight`. It accepts common aliases and model prefixes. The donor head can be `head.weight` or `lm_head.weight`. The full reference tables alone occupy **about 203 GB** on disk. Reserve additional space for the checkpoints, projections, heads and sequence cache.
+- [`bridge`](src/bridge.rs) accepts directories or individual `tokenizer.json` files. It reads the target’s native `engram_layer.lookup_table` when available, otherwise computes the normalized base. It verifies the reference vocabulary sizes and supports explicit `--target-base 92620 --donor-base 99092` checks. Use the complete target checkpoint to check the native mapping. The generic and model-specific LUT filenames contain identical bytes. Anchors keep the **raw** row IDs, while the hash uses **canonical** donor IDs.
+- The reference donor uses 24 heads per site with a width of 256. The extractor also supports compatible smaller checkpoints with a multiple-of-32 width, a configured prime sequence and the same layout. The CPU maps `donor.egm` and reads only selected rows into the CUDA path. Large page misses can dominate runtime.
+
+### 2. Capture frozen states, train and calibrate
+
+```bash
+./target/release/engram-graft dump \
+  --target-model /path/to/target-model \
+  --donor-engram ./work/donor_engram \
+  --bridge ./work/bridge \
+  --corpus ./data/train_sequences.jsonl \
+  --out-dir ./work/seq_cache
+
+./target/release/engram-graft train \
+  --exe ./cuda/epca_train \
+  --cache ./work/seq_cache \
+  --bridge ./work/bridge \
+  --out ./work/epca_v21.epca
+
+./target/release/engram-graft calibrate \
+  --cache ./work/seq_cache/val \
+  --weights ./work/epca_v21.epca \
+  --max-loss-rate 0.002
+```
+
+[`data/train_sequences.jsonl`](data/train_sequences.jsonl) is a small format example. Use representative, disjoint training and validation documents for a real run.
+
+- One line holds one contiguous sequence with `split` set to `train` or `val` and either `text` or `input_ids`. Supply both splits. Each sequence has $2\le L\le4097$ tokens. Optional `weights` are $L-1$ nonnegative cross-entropy weights. Optional `prompt_len` freezes the bank after that prefix. Zero or omission gives a fully causal bank during teacher forcing.
+- `dump` runs the local target in evaluation mode and records the tap and final pre-head state for each next-token prediction. Set `--tap-layer` and `--special-base` for another target. `--device` defaults to `auto`. Only enable `--trust-remote-code` for model code you have reviewed. For Python-free import use `--states` with `input_ids`, `tap` and `final_h` on each line. Each matrix contains $L-1$ rows of width $H$ (a final unused row is accepted).
+- `train` uses the frozen full-vocabulary head, teacher-forced cross-entropy, a base-hit KL penalty, a preservation hinge and shuffled-table nullification. The latter penalizes shuffled KL, residual energy and unnecessary memory use. Only the adapter receives clipped AdamW updates. Defaults are 24 epochs, `--lr 0.0003`, `--kl-retain 2.5` and `--kl-shuf 1.5`. A soft training gate gives way to the hard gate for calibration and inference.
+- `calibrate` checks 63 $(\tau,\alpha)$ pairs and a disabled baseline. By default a candidate may lose at most 0.2% of the base model’s correct next-token predictions. Mean real negative log-likelihood must not increase and the shuffled mean may rise by at most 0.002. The sweep rewards improvement over both controls and can select `alpha=0`. It writes `work/epca_v21.epca.calibration.json`. Add `--out ./work/calibrated.epca` to save a separate adapter with the selected defaults. The examples below use the original profiles.
+
+Both `train` and `calibrate` accept `--shards 1` (default), `2`, `4` or `8`. These are partitions of the donor projection columns. The CUDA code cycles partitions across visible GPUs, sums partial projections on the primary device using host staging and leaves the full head and optimizer on that device. A single GPU can exercise every partition count. The whole target must still fit the chosen capture device map, and the primary GPU needs space for the head and training workspace.
+
+### Files and interoperability
+
+[`include/epca_format.h`](include/epca_format.h) defines the little-endian, versioned C and C++ layout.
+
+| File | Contents |
+| --- | --- |
+| `donor_engram/donor.egm` | `EPCAEGM1` header with prime sizes, multipliers and offsets, followed by two FP8 planes and two UE8M0 planes |
+| `donor_engram/{lm_head,wkv0,wkv1,q0,q1,k0,k1}.bin` | `EPCAMAT1` frozen matrices for initialization |
+| `bridge/target_to_donor_lut.bin` or `bridge/hy41_to_ds1214_lut.bin` | Raw 16-byte `SubwordEntry` array, four packed 24-bit IDs per entry |
+| `bridge/anchors.bin` | `EPCAANC1` raw target/donor pairs. The trainer also reads `HY41ANC1`. |
+| `seq_cache/` | `target_head.bin`, `cache.json` and `EPCASEQ1` documents in `sequences.bin` and `val/sequences.bin` |
+| `*.epca` | `EPCAW001`, a 4 KiB manifest with dimensions, profiles, pairing tags and 17 tensor descriptors, then row-major FP32 tensors |
+
+Keep the matching donor table, LUT and adapter together. The tags cover the LUT and table header. They help detect mismatched layouts and do not verify the full model payload.
+
+## Attach the adapter
+
+### CUDA
+
+[`cuda/epca_io.cuh`](cuda/epca_io.cuh) provides a file-backed `epca::Session` for engine integrations. This excerpt assumes a vector of prompt IDs and row-major FP32 device matrices (`epca::M`) for the tap, base logits, final hidden states and output head. Create the device context before allocating the matrices.
+
+```cpp
+#include "cuda/epca_io.cuh"
+
+epca::Context device;
+epca::Session session("work/epca_v21.epca", "work/donor_engram/donor.egm",
+                      "work/bridge/target_to_donor_lut.bin", 4096);
+session.stage(prompt_ids, tap);
+session.apply(base_logits, final_h, lm_head);
+session.commit(int(prompt_ids.size()));
+auto prefix = session.snapshot();
+session.enter_decode();
+```
+
+Pass a fifth constructor argument to select a shard count. The session checks the file tags, keeps accepted IDs in sync with the bank and applies corrections in place to eligible logits. During default prompt-only decode, `session.needs_tap()` returns false and `stage(new_ids)` skips donor reads. For a speculative tree, pass topologically ordered parents to `stage(ids, tap, parents)` with `-1` for the root, then `commit(count, path)` with the accepted slot indices. `commit(0)` rolls back the entire step. Use `begin(profile)` and `restore(prefix, prompt_ids)` for a new request. By default snapshots stay within their originating session.
+
+### PyTorch, Transformers and vLLM
+
+[`scripts/vllm_epca_hook.py`](scripts/vllm_epca_hook.py) works without the CUDA binaries after training. Use an eager causal LM with a full, dense, floating-point linear `lm_head`. The following example assumes `model` is loaded and `input_ids` has shape `[1, length]` on the embedding device, without padding.
+
+```python
+from scripts.vllm_epca_hook import attach
+
+paths = ("work/epca_v21.epca", "work/donor_engram/donor.egm",
+         "work/bridge/target_to_donor_lut.bin")
+with attach(model.eval(), *paths, alpha=1.0, shuffle=False,
+            tau_margin=2.40, delta_margin=1.00) as adapter:
+    tokens = adapter.generate(input_ids, max_new_tokens=64, do_sample=False)
+    adapter.reset(alpha=3.333333)
+    boosted = adapter.generate(input_ids, max_new_tokens=64, do_sample=False)
+```
+
+One read-only layer forward hook copies its input. One pre-head hook prepares the bank. A reversible wrapper reads the original logits and fuses the correction before sampling. Omit the profile arguments to use the manifest defaults. `adapter.generate` starts a new, single-sequence cached Transformers generation. For a custom PyTorch loop, call `adapter(input_ids, use_cache=True)` for prefill and `adapter(new_ids, decode=True, past_key_values=kv, use_cache=True)` for each incremental step. Reset between requests.
+
+For **eager vLLM**, integrate inside the worker that owns the model. Some workers call `compute_logits` directly. `attach_vllm` wraps that boundary and takes the same paths. In the worker’s forward loop, the sequence of calls is as follows.
+
+```python
+from scripts.vllm_epca_hook import attach_vllm
+
+adapter = attach_vllm(worker_model, *paths, alpha=1.0)
+adapter.feed(prompt_ids)
+hidden = worker_model(input_ids=prompt_ids, positions=positions)
+logits = worker_model.compute_logits(hidden[-1:])
+adapter.remove()
+```
+
+Keep the adapter installed through decode and call `feed(new_ids, decode=True)` before each subsequent forward. Pass `positions=...` to `feed` for selected absolute query rows other than the last rows. If a worker skips logits on a prefill chunk, call `adapter.finish_prefill()` after its backbone forward. Supply `tap_module`, `head_module` or a read-only `tap_input(args, kwargs)` for custom layouts. The reference hook supports one unpadded sequence and an unsharded output projection. Batched scheduling, graph replay, tensor-parallel logits, model-specific logit transforms and server routing need engine integration.
+
+For shared prefixes, save `snap = adapter.snapshot()` after prefill. Restore with `adapter.reset(prefix=snap, reuse=n, alpha=3.333333)` and feed only the suffix. The caller must check the matching first $n$ token IDs, restore the same backbone KV prefix and include `adapter.memory.namespace` in the cache key. A different adapter or a switch between the real, shuffled and disabled classes cannot restore the real snapshot.
+
+## Run a three-arm evaluation
+
+Use an endpoint that honors `ds_engram`, `ds_engram_alpha` and `ds_engram_shuffle`. A stock OpenAI-compatible endpoint may reject or ignore them. For single-request greedy text evaluation with a Transformers chat template, start the [local example server](scripts/serve_epca.py) in one terminal.
+
+```bash
+python scripts/serve_epca.py \
+  --target-model /path/to/target-model \
+  --weights ./work/epca_v21.epca \
+  --egm ./work/donor_engram/donor.egm \
+  --lut ./work/bridge/target_to_donor_lut.bin
+```
+
+In a second terminal, run the same cases first with the donor disabled, then with deranged rows, then with real rows. Use the same positive strength for the two active arms.
+
+```bash
+./target/release/engram-graft eval --url http://127.0.0.1:8000 --suite ./bench/public_3suite.jsonl --alpha 0.0 --out ./results/base.json
+./target/release/engram-graft eval --url http://127.0.0.1:8000 --suite ./bench/public_3suite.jsonl --alpha 3.333333 --shuffle --out ./results/shuffled.json
+./target/release/engram-graft eval --url http://127.0.0.1:8000 --suite ./bench/public_3suite.jsonl --alpha 3.333333 --out ./results/epca.json
+./target/release/engram-graft compare ./results/base.json ./results/shuffled.json ./results/epca.json
+```
+
+[`bench/public_3suite.jsonl`](bench/public_3suite.jsonl) contains three illustrative questions. The historical benchmark records are separate. Give every case a unique `id` and a `prompt` or `request.messages`. A string `expected` matches trimmed text exactly. An array accepts any normalized alternative. With `expected_keywords` every group must match and alternatives within a group are ORed. Optional `forbidden_chars` flag unwanted output. Tool-call cases require a server that supports tools.
+
+`eval` fixes temperature at zero, top-p at one and the first seed at 1214. It increments the seed per case. Use `--model`, `--max-tokens`, `--seed`, `--timeout` or `--effort omit` as needed. Set `EPCA_API_KEY` for a server that requires a bearer token. The server and chat template determine support for reasoning effort.
+
+`eval` separates `<think>…</think>` or `reasoning_content` from the visible answer and records completion, truncation, script diagnostics, latency and available token counts. A truncated partial hit does not count as a completed hit. `compare` checks the paired cases and decoding settings, reports wins, losses and ties, and computes the exact two-sided binomial sign test on discordant completed-hit outcomes. Review reports before sharing, as they include prompts and generated text.
+
+## Reference results
+
+These are **reported results from the original EPCA v2.1 experiments** with the reference pair. They provide context for the design. The bundled miniature tests verify implementation behavior and the included example questions do not reproduce these scores. Accuracy is specific to the evaluated subsets.
+
+| Benchmark | Mode | Before · Base | Shuffled table | After · EPCA v2.1 | Observed change |
+| --- | --- | ---: | ---: | ---: | --- |
+| OpenAI SimpleQA | Thinking on | 50.0% | 50.0% (±0.0 pt) | **58.3% (+8.3 pt)** | More exact dates and names |
+| PopQA + SimpleQA + MMLU-ProX-JA | Thinking on | 58.3% | 55.6% (−2.8 pt) | **61.1%** | +2.8 pt over base, +5.6 pt over shuffled |
+| Long-tail art, film and geography (`novel45_think`) | Thinking on | 46.7% | 46.7% (±0.0 pt) | **53.3% (+6.7 pt)** | Examples include *Guareña River* and *Landscape with Invisible Hand* |
+| GPQA-style + MATH-500, 82 items | Thinking on | 100.0% (82/82) | 98.8% (81/82) | **100.0% (82/82)** | Both base and real memory retained all 82 hits |
+| Stratified GPQA, MMLU-Pro and coding, 60 items | Thinking on | 98.3% (1 truncation) | 96.7% | **98.3% (0 truncations)** | GPQA thinking tokens −6.5%, MMLU-Pro latency −9.0%, coding 10/10 |
+| Blind factual holdout, 34 items | Instant / thinking on | 97.1% / 595 tokens | 97.1% / — | **100.0% (34/34) / 554 tokens** | Median thinking length −6.9% |
+| Long-tail parametric probe (`novel90`) | Direct | 25.6% (23/90) | 23.3% (21/90) | **30.0% (27/90)** | +4.4 pt over base, +6.7 pt over shuffled |
+
+**Throughput.** The original inference engine skipped about 72–78% of candidate rows on real workloads and retained roughly **98–100%** of native decode throughput. The report records 240+ tokens/s for structured output and 106–134 tokens/s during sustained thinking with speculative verification and prefix reuse. Speed varies with hardware, cache residency, the target model and the serving engine. The Python hook prioritizes readability and parity.
+
+## Limits and next steps
+
+A static dictionary can only contribute information represented by its surface $N$-grams. A new API absent from the donor may see no improvement. Accuracy can also fall when an ambiguous match opens the gate. Evaluate on held-out prompts and compare against both controls. The separate bank makes it possible to explore additional domain-specific memories, for example cinematography, graphic design or a codebase’s API.
+
+## References and related work
+
+- *Conditional Memory via Scalable Lookup: A New Axis of Sparsity for Large Language Models* ([arXiv:2601.07372](https://arxiv.org/abs/2601.07372))
+- *Trained Persistent Memory for Frozen Decoder-Only LLMs* ([arXiv:2603.22329](https://arxiv.org/abs/2603.22329))
+- *Deep Fusion Memory: Final-Layer Parametric Cross-Attention for Frozen LLMs* ([arXiv:2610.25100](https://arxiv.org/abs/2610.25100))
+- SeaKR and conformal logit-margin abstention ([arXiv:2406.19215](https://arxiv.org/abs/2406.19215), [arXiv:2405.01563](https://arxiv.org/abs/2405.01563))
+- [NemoSand](https://github.com/RNA4219/NemoSand) · [engram-glimmer](https://github.com/momonja/engram-glimmer)
+
+## License
+
+[MIT](LICENSE). The repository contains no third-party model weights. Obtain the checkpoints from their distributors under the respective licenses.

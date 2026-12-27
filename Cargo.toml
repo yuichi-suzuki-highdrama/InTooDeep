@@ -1,0 +1,24 @@
+[package]
+name = "engram-graft"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "MIT"
+description = "InTooDeep — cross-tokenizer episodic memory for frozen language models"
+repository = "https://github.com/yuichi-suzuki-highdrama/InTooDeep"
+include = [
+    "/src/**", "/include/**", "/cuda/*.cu", "/cuda/*.cuh", "/cuda/Makefile",
+    "/cuda/build_windows.cmd", "/tests/*.rs", "/tests/*.py", "/scripts/*.py",
+    "/bench/*.jsonl", "/data/*.jsonl", "/build.rs", "/README*.md", "/LICENSE",
+]
+
+[dependencies]
+anyhow = "1"
+clap = "4"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
+tokenizers = { version = "0.23", default-features = false, features = ["onig"] }
+ureq = { version = "3", features = ["json"] }
+
+[dev-dependencies]
+tempfile = "3"

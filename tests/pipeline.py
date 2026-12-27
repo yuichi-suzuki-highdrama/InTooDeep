@@ -1,0 +1,384 @@
+"""End-to-end small-checkpoint test. Run after cargo build --release and the CUDA build.
+
+Generates every weight locally in a temporary directory. Requires NumPy and
+PyTorch. The file format writer here is independent of the Rust extractor.
+"""
+from contextlib import contextmanager
+import io
+import json
+import math
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import torch
+from torch import nn
+from torch.nn import functional as F
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import vllm_epca_hook as hook  # noqa: E402
+
+EXT = ".exe" if os.name == "nt" else ""
+CLI = ROOT / "target" / "release" / ("engram-graft" + EXT)
+TRAINER = ROOT / "cuda" / ("epca_train" + EXT)
+H, D, E = 48, 32, 24 * 32
+SPECIAL = 28
+RNG = np.random.default_rng(42)
+
+
+@contextmanager
+def scratch():
+    # Inherit the workspace permissions so child processes can open the files.
+    path = ROOT / "work" / ("pipeline-" + uuid.uuid4().hex)
+    path.mkdir(parents=True)
+    try:
+        yield path
+    finally:
+        shutil.rmtree(path)
+
+
+def run(*args, reject=False):
+    command = [str(CLI), *map(str, args)]
+    env = {k: v for k, v in os.environ.items() if k.upper() != "EPCA_API_KEY"}
+    env["NO_PROXY"] = "127.0.0.1"
+    result = subprocess.run(command, cwd=ROOT, capture_output=True, encoding="utf-8",
+                            errors="replace", env=env)
+    if reject:
+        assert result.returncode != 0, command
+        return result.stderr
+    if result.returncode:
+        raise RuntimeError(f"{command}\n{result.stdout}\n{result.stderr}")
+    return json.loads(result.stdout)
+
+
+def write_json(path, value):
+    path.write_text(json.dumps(value), encoding="utf8")
+
+
+def safetensors(path, tensors):
+    offsets = 0
+    info, payload = {}, []
+    for key, (dtype, matrix) in tensors.items():
+        raw = matrix.tobytes()
+        info[key] = {"dtype": dtype, "shape": list(matrix.shape),
+                     "data_offsets": [offsets, offsets + len(raw)]}
+        offsets += len(raw)
+        payload.append(raw)
+    header = json.dumps(info, separators=(",", ":")).encode()
+    header += b" " * (-len(header) % 8)
+    path.write_bytes(struct.pack("<Q", len(header)) + header + b"".join(payload))
+
+
+def bf16(values):
+    return "BF16", (values.astype("<f4").view("<u4") >> 16).astype("<u2")
+
+
+def tokenizer(path, tokens):
+    added = [dict(id=i, content=t, special=True, normalized=False, lstrip=False,
+                  rstrip=False, single_word=False) for i, t in enumerate(tokens[:3])]
+    write_json(path / "tokenizer.json", {
+        "version": "1.0", "added_tokens": added, "model": {
+            "type": "BPE", "vocab": {s: i for i, s in enumerate(tokens)},
+            "merges": [["a", "b"]] if "ab" in tokens else [], "byte_fallback": True,
+        }
+    })
+
+
+def fp8(shape):
+    signs = RNG.integers(0, 2, shape, dtype=np.uint8) * 128
+    magnitude = RNG.integers(37, 57, shape, dtype=np.uint8)
+    return "F8_E4M3", signs | magnitude
+
+
+def files(root, *, single=False):
+    target, donor = root / "target", root / "donor"
+    target.mkdir()
+    donor.mkdir()
+    common = ["<start>", "<end>", "<pad>", *"abcdefghijklmnopqrstuvwxyz"]
+    target_vocab = common + ["ab", "abcd", "<0xE3>", "A", "π"]
+    donor_vocab = common[:3] + common[3:][::-1] + ["π"]
+    tokenizer(target, target_vocab)
+    tokenizer(donor, donor_vocab)
+    head = RNG.normal(0, 0.14, (len(target_vocab), H)).astype("<f4")
+    head[SPECIAL:] *= 0.2
+    if single:
+        write_json(target / "config.json", {"tie_word_embeddings": True})
+        head = head.astype("<f2").astype("<f4")
+    safetensors(target / "model.safetensors", {
+        ("model.embed_tokens.weight" if single else "lm_head.weight"):
+            (("F16", head.astype("<f2")) if single else ("F32", head)),
+        "model.layers.1.engram_layer.lookup_table": ("I32", np.arange(len(target_vocab), dtype="<i4") % 29),
+    })
+    primes = [n for n in range(17, 400) if all(n % d for d in range(2, math.isqrt(n) + 1))][:48]
+    counts = [sum(primes[:24]), sum(primes[24:])]
+    write_json(donor / "config.json", {"text_config": {
+        "engram_vocab_size": 17, "engram_num_embeddings": counts,
+        "engram_layer_ids": [1, 14], "engram_compressed_vocab_size": len(donor_vocab)
+    }})
+    index, combined = {}, {}
+    for i, layer in enumerate((1, 14)):
+        prefix = f"layers.{layer}.engram."
+        tensors = {
+            prefix + "embed.weight": fp8((counts[i], 32)),
+            prefix + "embed.scale": ("F8_E8M0", RNG.integers(124, 128, (counts[i], 1), dtype=np.uint8)),
+            prefix + "wkv.weight": fp8((5 * D, E)),
+            prefix + "wkv.scale": ("U8", RNG.integers(121, 124, (5, E // 32), dtype=np.uint8)),
+            prefix + "q_weight": bf16(RNG.normal(1, .05, (4, D))),
+            prefix + "k_weight": bf16(RNG.normal(1, .05, (4, D))),
+        }
+        if i == 0:
+            tensors["head.weight"] = bf16(RNG.normal(0, 0.12, (len(donor_vocab), D)))
+        if single:
+            # Alternative donor layout: standalone W_V, dense FP16 and model prefix.
+            del tensors[prefix + "wkv.weight"], tensors[prefix + "wkv.scale"]
+            tensors[prefix + "W_V.weight"] = "F16", RNG.normal(0, .02, (D, E)).astype("<f2")
+            combined.update({"model." + key: value for key, value in tensors.items()})
+            continue
+        name = f"model-0000{i+1}-of-00002.safetensors"
+        safetensors(donor / name, tensors)
+        index.update({key: name for key in tensors})
+    if single:
+        safetensors(donor / "model.safetensors", combined)
+    else:
+        write_json(donor / "model.safetensors.index.json", {"weight_map": index})
+    return target, donor, head
+
+
+class PositionLayer(nn.Module):
+    def forward(self, positions, hidden_states):
+        assert not positions.is_floating_point()
+        return hidden_states
+
+
+class ToyModel(nn.Module):
+    def __init__(self, weight):
+        super().__init__()
+        self.layers = nn.ModuleList([nn.Identity()])
+        self.embedding = nn.Embedding(weight.shape[0], H)
+        self.lm_head = nn.Linear(H, weight.shape[0], bias=False)
+        with torch.no_grad():
+            self.lm_head.weight.copy_(torch.from_numpy(weight))
+
+    def get_input_embeddings(self):
+        return self.embedding
+
+    def forward(self, input_ids, use_cache=False):
+        return self.lm_head(self.layers[0](self.embedding(input_ids)))
+
+    def compute_logits(self, hidden_states, sampling_metadata=None):
+        # Exercise the worker path which bypasses lm_head.forward.
+        if sampling_metadata is not None:
+            hidden_states = hidden_states.index_select(0, sampling_metadata.selected_token_indices)
+        return F.linear(hidden_states, self.lm_head.weight)
+
+
+def corpus(root, model):
+    val = None
+    with (root / "states.jsonl").open("w", encoding="utf8") as file:
+        for i, length in enumerate([17, 23, 14, 29]):
+            tokens = RNG.integers(3, 27, length).tolist()
+            tokens[:4] = [0, 30, 31, 29]
+            ids = torch.tensor([tokens[:-1]])
+            final = model.embedding(ids).detach().squeeze(0)
+            doc = dict(input_ids=tokens, split="val" if i == 3 else "train",
+                       prompt_len=9 if i in (1, 3) else 0, tap=final.tolist(), final_h=final.tolist(),
+                       weights=[0.0 if j % 5 == 0 else 1.0 for j in range(length - 1)])
+            file.write(json.dumps(doc) + "\n")
+            val = doc
+    # Verify the Python -> Rust binary capture protocol independently of
+    # Transformers installation or any downloaded model code.
+    frame = io.BytesIO()
+    hook._frame(model, None, model.layers[0], val, H, frame)
+    raw = frame.getvalue()
+    n = len(val["input_ids"]) - 1
+    assert struct.unpack_from("<3I", raw) == (1, n + 1, 9)
+    planes = np.frombuffer(raw, dtype="<f4", offset=12 + 4 * (2 * n + 1)).reshape(2, n, H)
+    np.testing.assert_array_equal(planes[0], val["tap"])
+    np.testing.assert_array_equal(planes[1], val["final_h"])
+    return val
+
+
+def check_report(paths, model, doc, report):
+    ids = doc["input_ids"][:-1]
+    cutoff = doc["prompt_len"]
+    x = torch.tensor(doc["final_h"])
+    y = torch.tensor(doc["input_ids"][1:])
+    head = model.lm_head.weight.detach()
+    base = F.linear(x, head)
+    reader = hook.EPCA(*paths)
+    worst = 0.0
+    changes = []
+    for shuffle, key in [(False, "nll"), (True, "shuffled_nll")]:
+        reader.reset(alpha=1, shuffle=shuffle)
+        reader.append(ids[:cutoff], x[:cutoff])
+        reader.append(ids[cutoff:], None, decode=True)
+        assert len(reader.ids) == cutoff and reader.length == len(ids)
+        for row in report["grid"]:
+            reader.alpha = row["alpha"]
+            reader.tau = row["tau_margin"]
+            z = reader.correct(x, base, head)
+            diff = abs(F.cross_entropy(z, y).item() - row[key])
+            worst = max(worst, diff)
+            assert diff < 3e-5, (row, key, diff)
+            assert int((z.argmax(-1) == y).sum()) == row["shuffled_hits" if shuffle else "hits"]
+            if row["alpha"] == 1 and abs(row["tau_margin"] - 2.4) < 0.0001:
+                changes.append(z - base)
+    assert torch.count_nonzero(changes[0]) and not torch.equal(changes[0], changes[1])
+    assert torch.count_nonzero(changes[0][:, SPECIAL:]) == 0
+    print(f"PASS {len(report['grid'])} CUDA grid points x 2 arms vs PyTorch, max NLL error {worst:.3g}")
+
+
+@torch.no_grad()
+def check_hooks(paths, model, doc, device):
+    model = model.to(device)
+    ids = torch.tensor([doc["input_ids"][:-1]], device=device)
+    before = {name: p.clone() for name, p in model.named_parameters()}
+    base = model(ids)
+    with hook.attach(model, *paths, alpha=0) as adapter:
+        assert torch.equal(adapter(ids), base)
+        adapter.reset(alpha=1)
+        daily = adapter(ids)
+        assert not torch.equal(base, daily)
+        assert torch.equal(base[..., SPECIAL:], daily[..., SPECIAL:])
+        snap = adapter.snapshot()
+        adapter.reset(prefix=snap, reuse=8, alpha=hook.RECALL_BOOST)
+        reused = adapter(ids[:, 8:])
+        adapter.reset(alpha=hook.RECALL_BOOST)
+        boost = adapter(ids)
+        torch.testing.assert_close(reused, boost[:, 8:], rtol=3e-5, atol=1e-5)
+        torch.testing.assert_close(boost - base, (daily - base) * hook.RECALL_BOOST,
+                                   rtol=4e-4, atol=3e-6)
+        adapter.reset(alpha=1, prefix=snap)
+        step = adapter(ids[:, :1], decode=True)
+        assert step.shape[1] == 1 and adapter.snapshot().ids == snap.ids
+        for profile in (dict(alpha=0), dict(alpha=1, shuffle=True)):
+            try:
+                adapter.reset(prefix=snap, **profile)
+            except ValueError:
+                pass
+            else:
+                raise AssertionError("control shared the real bank")
+        adapter.reset(alpha=1, shuffle=True)
+        assert not torch.equal(adapter(ids), daily)
+        assert len(model.layers[0]._forward_hooks) == 1
+        assert len(model.lm_head._forward_pre_hooks) == 1
+    assert torch.equal(model(ids), base)
+    assert not model.layers[0]._forward_hooks and not model.lm_head._forward_pre_hooks
+    with hook.attach_vllm(model, *paths, alpha=1, shards=4) as worker:
+        worker.feed(ids)
+        hidden = model.layers[0](model.embedding(ids))
+        result = model.compute_logits(hidden)
+        torch.testing.assert_close(result, daily, rtol=3e-5, atol=1e-5)
+    positions = torch.arange(ids.numel(), device=device)
+    layer = PositionLayer()
+    # A worker may omit logits entirely on all but its last prefill chunk
+    # and then select only some of that chunk's hidden rows for sampling.
+    with hook.attach_vllm(model, *paths, tap_module=layer, shards=8) as worker:
+        worker.feed(ids[0, :8])
+        layer(positions[:8], model.embedding(ids[0, :8]))
+        worker.finish_prefill()
+        worker.feed(ids[0, 8:])
+        hidden = layer(positions[8:], hidden_states=model.embedding(ids[0, 8:]))
+        selection = torch.tensor([0, 3, hidden.shape[0] - 1], device=device)
+        selected = model.compute_logits(hidden, SimpleNamespace(selected_token_indices=selection))
+        torch.testing.assert_close(selected, daily[0, selection + 8], rtol=3e-5, atol=1e-5)
+        assert worker.snapshot().ids == tuple(ids[0].tolist())
+    assert not layer._forward_hooks
+    for name, p in model.named_parameters():
+        assert torch.equal(p, before[name]), name
+    assert torch.equal(model.compute_logits(model.embedding(ids)), base)
+    print(f"PASS {device} forward hooks, control isolation, prefix reuse, worker projection, removal")
+
+
+def pipeline(root, *, single=False):
+    target, donor, head = files(root, single=single)
+    model = ToyModel(head).eval()
+    doc = corpus(root, model)
+    tables, bridge, cache = root / "tables", root / "bridge", root / "cache"
+    out = root / "model.epca"
+    source = donor / "model.safetensors" if single else donor
+    run("extract", "--donor-safetensors", source, "--out-dir", tables)
+    bridge_args = ("bridge", "--donor-model", donor, "--target-model", target, "--out-dir", bridge)
+    info = run(*bridge_args)
+    assert info["target_base"] == 29 and info["donor_base"] == 30 and info["native_lookup"]
+    assert "canonical base" in run(*bridge_args, "--target-base", "30", reject=True)
+    lut = bridge / "target_to_donor_lut.bin"
+    data = lut.read_bytes()
+    assert data == (bridge / "hy41_to_ds1214_lut.bin").read_bytes()
+    assert data[16 * 30:16 * 30 + 2] == bytes((4, 1))
+    assert data[16 * 31:16 * 31 + 2] == bytes((0, 2))
+    assert (bridge / "anchors.bin").read_bytes()[:8] == b"EPCAANC1"
+    dump = ("dump", "--states", "--target-model", target, "--bridge", bridge,
+            "--donor-engram", tables, "--out-dir", cache, "--tap-layer", 0, "--special-base", SPECIAL)
+    run(*dump, "--corpus", root / "states.jsonl")
+    shards = 8 if single else 2
+    fit = ("train", "--cache", cache, "--bridge", bridge, "--epochs", 2,
+           "--shards", shards, "--out", out)
+    meta = run(*fit, "--exe", TRAINER)
+    assert meta["tensors"] == 17 and meta["shards"] == shards
+    report_file = root / "grid.json"
+    calibrated = root / "calibrated.epca"
+    args = ("calibrate", "--exe", TRAINER, "--cache", cache / "val",
+            "--max-loss-rate", .002, "--report", report_file, "--out", calibrated)
+    if single:
+        args += ("--shards", 4)
+    result = run(*args, "--weights", out)
+    report = json.loads(report_file.read_text())
+    assert len(report["grid"]) == 64 and result["calibration"]["tokens"] == len(doc["weights"])
+    paths = (out, tables / "donor.egm", lut)
+    chosen = hook.EPCA(calibrated, *paths[1:])
+    assert math.isclose(chosen.alpha, report["alpha"], abs_tol=1e-6)
+    assert math.isclose(chosen.tau, report["tau_margin"], abs_tol=1e-6)
+    layout = "single, standalone FP16 W_V, tied head" if single else "indexed, fused FP8 W_KV"
+    print(f"PASS {layout} -> LUT/anchors -> sequence cache -> train -> calibrate")
+    check_report(paths, model, doc, report)
+    if single:
+        return
+    # The quick start uses the default executable path and a report-only sweep.
+    default = run("calibrate", "--cache", cache / "val", "--weights", out, "--max-loss-rate", .002)
+    assert Path(default["calibration"]["report"]).read_bytes() == report_file.read_bytes()
+    check_hooks(paths, model, doc, "cpu")
+    if torch.cuda.is_available():
+        check_hooks(paths, model, doc, "cuda")
+    bad = root / "invalid.epca"
+    raw = bytearray(out.read_bytes())
+    raw[160] ^= 1
+    bad.write_bytes(raw)
+    assert "tensor" in run(*args, "--weights", bad, reject=True)
+    try:
+        hook.EPCA(bad, *paths[1:])
+    except ValueError as error:
+        assert "descriptor" in str(error)
+    else:
+        raise AssertionError("malformed checkpoint accepted")
+    print("PASS cross-language descriptor validation")
+    previous = out.read_bytes()
+    assert "CUDA trainer failed" in run(*fit, "--exe", CLI, reject=True)
+    assert "overwrite" in run("calibrate", "--cache", cache / "val", "--weights", out,
+                              "--out", out, "--exe", TRAINER, reject=True)
+    assert out.read_bytes() == previous and not list(root.rglob("*.part"))
+    print("PASS failed training and invalid calibration preserve previous weights")
+    # A partial re-dump must not mix fresh target weights with old states.
+    cached = {file: file.read_bytes() for file in cache.rglob("*") if file.is_file()}
+    safetensors(target / "model.safetensors", {"lm_head.weight": ("F32", head * 2)})
+    write_json(root / "val_only.jsonl", doc)
+    assert "both train and val" in run(*dump, "--corpus", root / "val_only.jsonl", reject=True)
+    assert all(path.read_bytes() == data for path, data in cached.items())
+    assert not list(root.rglob("*.part"))
+    print("PASS interrupted dump preserves the previous sequence cache")
+
+
+if __name__ == "__main__":
+    torch.manual_seed(10)
+    torch.set_num_threads(1)
+    with scratch() as temp:
+        pipeline(temp)
+    with scratch() as temp:
+        pipeline(temp, single=True)

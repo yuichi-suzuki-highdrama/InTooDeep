@@ -1,0 +1,631 @@
+"""InTooDeep EPCA v2.1 reference adapter and optional training-state capture.
+
+Use attach(model, weights, egm, lut) on a PyTorch causal LM with a linear
+output projection. Call adapter.feed(input_ids) before each forward. Use
+decode=True for incremental tokens and adapter.reset() for a new request.
+One adapter handles one unpadded sequence at a time. See README.md for
+prefix snapshots, the eager vLLM worker integration and the file formats.
+"""
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import math
+import os
+import struct
+import sys
+from dataclasses import dataclass
+from functools import wraps
+from pathlib import Path
+from typing import Iterable
+
+import numpy as np
+import torch
+from torch import Tensor, nn
+from torch.nn import functional as F
+
+
+DAILY = 1.0
+RECALL_BOOST = 3.333333
+TAU_MARGIN = 2.40
+DELTA_MARGIN = 1.00
+HEADS, WIDTH, J, K = 8, 64, 512, 256
+EPS = 1e-5
+
+
+def _check(condition, message: str) -> None:
+    if not condition:
+        raise ValueError(message)
+
+
+def _tag(data: bytes) -> int:
+    tag = 14695981039346656037
+    for byte in data:
+        tag = ((tag ^ byte) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return tag
+
+
+def _weights(path: Path, device: torch.device):
+    with path.open("rb") as file:
+        header = file.read(4096)
+        _check(len(header) == 4096 and header[:8] == b"EPCAW001", "bad .epca header")
+        (version, size, count, hidden, vocab, e, heads, width, value_width,
+         buckets, nonlocal_heads, special, target_base, donor_base, shards,
+         flags, tau, ramp, alpha, folded, eps, tap, lut_tag, table_tag) = struct.unpack_from(
+            "<16I5fI2Q", header, 8
+        )
+        _check((version, size, count) == (1, 4096, 17), "unsupported .epca version")
+        _check((heads, width, value_width, buckets, nonlocal_heads) == (8, 64, 256, 8, 4),
+               "unsupported attention geometry")
+        _check(0 < hidden <= 65536 and 1 < vocab <= 2**24 and 0 < special <= vocab
+               and 0 < target_base <= vocab and 0 < donor_base <= 2**24
+               and 0 < e <= 24 * 4096 and e % 768 == 0
+               and shards in (1, 2, 4, 8) and flags in (0, 1), "invalid dimensions")
+        _check(folded == np.float32(0.15) and eps == np.float32(EPS)
+               and all(math.isfinite(v) for v in (tau, ramp, alpha))
+               and tau > 0 and ramp > 0 and alpha >= 0, "invalid scales")
+        shapes = [
+            ("F0", K, e), ("W_K0", J, e), ("F1", K, e), ("W_K1", J, e),
+            ("U_K", J, hidden), ("b_K", 1, J), ("W_Q", J, hidden),
+            ("gamma_Q", 1, J), ("gamma_K", 1, J), ("dist_bias", 8, 8),
+            ("sink_key", 8, 64), ("sink_bias", 1, 8), ("W_V1", K, J),
+            ("W_V2", J, K), ("W_g", 8, hidden), ("b_g", 1, 8),
+            ("W_out", hidden, J),
+        ]
+        offset = 4096
+        for i, (name, r, c) in enumerate(shapes):
+            spec = struct.unpack_from("<24sIIQQ", header, 128 + 48 * i)
+            _check(spec == (name.encode().ljust(24, b"\0"), r, c, offset, 4 * r * c),
+                   f"invalid .epca descriptor {name}")
+            offset += 4 * r * c
+        _check(os.fstat(file.fileno()).st_size == offset, "invalid .epca payload length")
+        weights = {}
+        for name, r, c in shapes:
+            values = np.fromfile(file, dtype="<f4", count=r * c).reshape(r, c)
+            _check(np.isfinite(values).all(), f"nonfinite {name}")
+            weights[name] = torch.from_numpy(values).to(device)
+    meta = dict(hidden=hidden, vocab=vocab, site_dim=e, special=special, tap=tap,
+                donor_base=donor_base, target_base=target_base, lut_tag=lut_tag,
+                table_tag=table_tag, alpha=alpha, tau=tau, ramp=ramp, prompt_bank=bool(flags))
+    return meta, weights
+
+
+def _prime(n: int) -> bool:
+    return n >= 2 and all(n % i for i in range(2, math.isqrt(n) + 1))
+
+
+class _Tables:
+    """Keep the full donor file mapped on CPU. Gather only the selected rows."""
+
+    def __init__(self, path: Path, lut_path: Path, meta: dict):
+        with path.open("rb") as file:
+            header = file.read(4096)
+        _check(len(header) == 4096 and header[:8] == b"EPCAEGM1"
+               and _tag(header) == meta["table_tag"], "incompatible .egm header")
+        version, size, sites, heads, width, group, base, pad, l0, l1 = struct.unpack_from(
+            "<10I", header, 8
+        )
+        _check((version, size, sites, heads, group, base) ==
+               (1, 4096, 2, 24, 32, meta["donor_base"]) and width * 24 == meta["site_dim"]
+               and pad < base and l0 != l1, "invalid donor layout")
+        self.pad = pad
+        self.width = width
+        self.mult = np.frombuffer(header, dtype="<u8", count=8, offset=48).reshape(2, 4)
+        self.primes = np.frombuffer(header, dtype="<u4", count=48, offset=112).astype(np.uint64)
+        _check(np.all(self.primes[1:] > self.primes[:-1]) and
+               all(_prime(int(p)) for p in self.primes) and np.all(self.mult % 2 == 1),
+               "invalid prime heads or multipliers")
+        self.primes = self.primes.reshape(2, 24)
+        self.first = np.cumsum(self.primes, axis=1) - self.primes
+        offsets = struct.unpack_from("<4Q", header, 304)
+        self.planes = []
+        end = 4096
+        for i in range(4):
+            rows = int(self.primes[i % 2].sum())
+            cols = width if i < 2 else width // 32
+            _check(offsets[i] == end and end + rows * cols <= path.stat().st_size,
+                   "invalid table offsets")
+            self.planes.append(np.memmap(path, dtype=np.uint8, mode="r",
+                                         offset=end, shape=(rows, cols)))
+            end += rows * cols
+        _check(path.stat().st_size == end, "trailing .egm bytes")
+        _check(0 < lut_path.stat().st_size <= 16 * meta["vocab"], "invalid LUT length")
+        raw = lut_path.read_bytes()
+        _check(len(raw) % 16 == 0 and _tag(raw) == meta["lut_tag"], "incompatible LUT")
+        lut = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 16)
+        self.count = lut[:, 0]
+        _check(np.all(((self.count == 0) & (lut[:, 1] == 2)) |
+                      ((self.count >= 1) & (self.count <= 4) & (lut[:, 1] == 1))),
+               "invalid LUT flags")
+        lanes = lut[:, 4:].astype(np.uint32).reshape(-1, 4, 3)
+        self.ids = lanes[:, :, 0] | (lanes[:, :, 1] << 8) | (lanes[:, :, 2] << 16)
+        _check(np.all(self.ids < base), "canonical ID outside donor vocabulary")
+        bits = np.arange(256)
+        exp = (bits >> 3) & 15
+        mant = (bits & 7) + np.where(exp, 8, 0)
+        self.fp8 = np.ldexp(np.where(bits & 128, -mant, mant).astype(np.float32),
+                            np.maximum(1, exp) - 10)
+
+    def suffixes(self, tokens: list[int], previous: tuple[int, ...]):
+        suffix = previous
+        result = np.empty((len(tokens), 4), dtype=np.uint64)
+        keep = np.zeros(len(tokens), dtype=bool)
+        for i, token in enumerate(tokens):
+            n = int(self.count[token]) if 0 <= token < len(self.count) else 0
+            if n:
+                suffix = (tuple(self.ids[token, :n][::-1]) + suffix)[:4]
+                keep[i] = True
+            else:
+                suffix = (self.pad,) * 4
+            result[i] = suffix
+        return result, keep, suffix
+
+    def gather(self, site: int, suffix: np.ndarray, keep: np.ndarray, shuffle: bool):
+        # All hash arithmetic is unsigned. The column order is 2x8, 3x8, 4x8.
+        partial = np.bitwise_xor.accumulate(suffix * self.mult[site], axis=1)
+        hashes = np.repeat(partial[:, 1:], 8, axis=1)
+        sizes = self.primes[site]
+        rows = hashes % sizes
+        if shuffle:
+            order = np.repeat(np.arange(1, 4, dtype=np.uint64), 8)
+            rows = (rows + 1 + (0x9E3779B9 * order) % (sizes - 1)) % sizes
+        rows = (rows + self.first[site])[keep].astype(np.int64)
+        raw = self.planes[site][rows]
+        scales = self.planes[site + 2][rows]
+        _check(not np.any((raw & 127) == 127) and not np.any(scales == 255),
+               "nonfinite table row")
+        values = np.zeros((len(keep), 24, self.width), dtype=np.float32)
+        expanded = np.repeat(scales.astype(np.int16) - 127, 32, axis=2)
+        values[keep] = np.ldexp(self.fp8[raw], expanded)
+        _check(np.isfinite(values).all(), "overflow in table row")
+        return torch.from_numpy(values.reshape(len(keep), -1))
+
+
+def _tokens(ids: Tensor | Iterable[int]) -> list[int]:
+    if isinstance(ids, Tensor):
+        _check(ids.ndim == 1 or (ids.ndim == 2 and ids.shape[0] == 1), "expected one unpadded request")
+        ids = ids.reshape(-1).tolist()
+    result = list(ids)
+    _check(result and all(isinstance(x, (int, np.integer)) for x in result), "expected integral token IDs")
+    return result
+
+
+def _tap(entry: Tensor, count: int, hidden: int) -> Tensor:
+    _check(isinstance(entry, Tensor) and entry.ndim >= 2 and
+           entry.shape[-1] in (hidden, 4 * hidden), "unsupported layer input")
+    x = entry.detach()
+    if x.numel() == count * hidden:
+        return x.reshape(count, hidden).float().clone()
+    _check(x.numel() == count * 4 * hidden, "expected one or four streams per token")
+    return x.reshape(count, 4, hidden).float().mean(dim=1)
+
+
+def _layer(model: nn.Module, index: int) -> nn.Module:
+    for path in ("model.layers", "layers", "transformer.h", "language_model.model.layers",
+                 "model.language_model.layers"):
+        try:
+            layers = model.get_submodule(path)
+        except AttributeError:
+            continue
+        if 0 <= index < len(layers):
+            return layers[index]
+    raise ValueError(f"cannot locate layer {index}, supply tap_module explicitly")
+
+
+def _rms(x: Tensor, gamma: Tensor) -> Tensor:
+    x = x.reshape(-1, HEADS, WIDTH)
+    return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + EPS) * gamma.view(HEADS, WIDTH)
+
+
+@dataclass(frozen=True)
+class Prefix:
+    owner: object
+    namespace: str
+    ids: tuple[int, ...]
+    keys: Tensor
+    values: Tensor
+    live: Tensor
+
+
+class EPCA:
+    """File-backed inference state for one sequence. The backbone is frozen."""
+
+    def __init__(self, weights, egm, lut, *, device="cpu", alpha=None, shuffle=False,
+                 tau_margin=None, delta_margin=None, prompt_bank=None, shards=1):
+        self.device = torch.device(device)
+        self.meta, self.w = _weights(Path(weights), self.device)
+        self.tables = _Tables(Path(egm), Path(lut), self.meta)
+        self.hidden = self.meta["hidden"]
+        self.special = self.meta["special"]
+        self.tau = self.meta["tau"] if tau_margin is None else float(tau_margin)
+        self.ramp = self.meta["ramp"] if delta_margin is None else float(delta_margin)
+        self.prompt_bank = self.meta["prompt_bank"] if prompt_bank is None else bool(prompt_bank)
+        _check(math.isfinite(self.tau) and math.isfinite(self.ramp) and self.tau > 0 and self.ramp > 0,
+               "invalid margin profile")
+        _check(shards in (1, 2, 4, 8), "expected 1, 2, 4 or 8 shards")
+        self.shards = shards
+        self._owner = object()
+        self.reset(alpha=self.meta["alpha"] if alpha is None else alpha, shuffle=shuffle)
+
+    @property
+    def namespace(self) -> str:
+        """Use this class alongside the engine's own model and KV prefix identity."""
+        return "base" if self.alpha == 0 else "shuffled" if self.shuffle else "real"
+
+    def reset(self, *, alpha=None, shuffle=None, prefix: Prefix | None = None, reuse=None):
+        if alpha is not None:
+            _check(math.isfinite(alpha) and alpha >= 0, "invalid alpha")
+            self.alpha = float(alpha)
+        if shuffle is not None:
+            self.shuffle = bool(shuffle)
+        self.ids = []
+        self.last = (self.tables.pad,) * 4
+        self.length = 0
+        self.decoding = False
+        self.keys = torch.empty((0, HEADS, WIDTH), device=self.device)
+        self.values = torch.empty_like(self.keys)
+        self.live = torch.empty(0, dtype=torch.bool, device=self.device)
+        if prefix is None:
+            return
+        _check(prefix.owner is self._owner and prefix.namespace == self.namespace and self.alpha > 0,
+               "incompatible prefix cache class or checkpoint")
+        n = len(prefix.ids) if reuse is None else reuse
+        _check(0 <= n <= len(prefix.ids), "invalid prefix length")
+        self.ids = list(prefix.ids[:n])
+        self.length = n
+        self.keys = prefix.keys[:n].clone()
+        self.values = prefix.values[:n].clone()
+        self.live = prefix.live[:n].clone()
+        _, _, self.last = self.tables.suffixes(self.ids[-4:], self.last)
+
+    def snapshot(self) -> Prefix:
+        _check(self.alpha > 0 and len(self.ids) > 0, "no active prefix")
+        return Prefix(self._owner, self.namespace, tuple(self.ids),
+                      self.keys.clone(), self.values.clone(), self.live.clone())
+
+    def _project(self, x: Tensor, name: str) -> Tensor:
+        weight = self.w[name]
+        if self.shards == 1:
+            return F.linear(x, weight)
+        pairs = zip(x.chunk(self.shards, dim=1), weight.chunk(self.shards, dim=1))
+        return sum(F.linear(block, part) for block, part in pairs)
+
+    @torch.no_grad()
+    def append(self, ids: Tensor | Iterable[int], tap: Tensor | None, *, decode=False) -> None:
+        tokens = _tokens(ids)
+        _check(all(0 <= x < self.meta["vocab"] for x in tokens), "ID outside target vocabulary")
+        _check(decode or not self.decoding, "reset before prefill of a new turn")
+        if self.alpha == 0 or (decode and self.prompt_bank):
+            self.length += len(tokens)
+            self.decoding = decode
+            return
+        entry = _tap(tap, len(tokens), self.hidden).to(self.device)
+        suffixes, live, last = self.tables.suffixes(tokens, self.last)
+        w = self.w
+        keys, values = [self.keys], [self.values]
+        for start in range(0, len(tokens), 256):
+            part = slice(start, start + 256)
+            key = F.linear(entry[part], w["U_K"]) + w["b_K"]
+            v = []
+            for site in (0, 1):
+                e = self.tables.gather(site, suffixes[part], live[part], self.shuffle).to(self.device)
+                key = key + self._project(e, f"W_K{site}")
+                v.append(self._project(e, f"F{site}"))
+            val = torch.cat(v, dim=-1)
+            val = val + F.linear(F.silu(F.linear(val, w["W_V1"])), w["W_V2"])
+            keys.append(_rms(key, w["gamma_K"]))
+            values.append(val.reshape(-1, HEADS, WIDTH))
+        self.keys = torch.cat(keys, 0)
+        self.values = torch.cat(values, 0)
+        self.live = torch.cat([self.live, torch.from_numpy(live).to(self.device)])
+        self.ids.extend(tokens)
+        self.last = last
+        self.length += len(tokens)
+        self.decoding = decode
+
+    def _delta(self, x: Tensor, positions: Tensor) -> Tensor:
+        w = self.w
+        q = _rms(F.linear(x, w["W_Q"]), w["gamma_Q"])
+        scores = torch.einsum("nhd,mhd->nhm", q, self.keys) * 0.125
+        cols = torch.arange(len(self.ids), device=self.device)
+        dist = positions[:, None] - cols[None, :]
+        boundaries = torch.tensor([1, 2, 4, 8, 16, 32, 64], device=self.device)
+        buckets = torch.bucketize(dist, boundaries, right=True)
+        scores = scores + w["dist_bias"][:, buckets].permute(1, 0, 2)
+        minimum = (torch.arange(HEADS, device=self.device) < 4).long() * 2
+        allowed = (dist[:, None, :] >= minimum[None, :, None]) & self.live[None, None, :]
+        scores.masked_fill_(~allowed, -torch.inf)
+        sink = (q * w["sink_key"]).sum(-1) * 0.125 + w["sink_bias"]
+        prob = torch.softmax(torch.cat((sink.unsqueeze(-1), scores), dim=-1), dim=-1)
+        attended = torch.einsum("nhm,mhd->nhd", prob[:, :, 1:], self.values)
+        gate = torch.sigmoid(F.linear(x, w["W_g"]) + w["b_g"])
+        return F.linear((attended * gate[..., None]).flatten(1), w["W_out"])
+
+    @torch.no_grad()
+    def correct(self, hidden: Tensor, base: Tensor, weight: Tensor, positions=None) -> Tensor:
+        """Fuse pre-sampling logits. Closed rows and special columns are never written."""
+        if self.alpha == 0 or not self.ids:
+            return base
+        _check(base.device == hidden.device == weight.device and weight.is_floating_point(),
+               "a co-located floating-point unembedding is required")
+        _check(weight.ndim == 2 and weight.shape[1] == self.hidden
+               and base.shape[-1] == self.meta["vocab"] and weight.shape[0] >= base.shape[-1],
+               "expected full-vocabulary logits and unembedding")
+        x = hidden.reshape(-1, self.hidden)
+        logits = base.reshape(-1, base.shape[-1])
+        n = len(x)
+        _check(n == len(logits) and n <= self.length, "query/position mismatch")
+        if positions is None:
+            positions = torch.arange(self.length - n, self.length, device=self.device)
+        else:
+            positions = torch.as_tensor(positions, dtype=torch.long, device=self.device).reshape(-1)
+            _check(len(positions) == n and bool(((positions >= 0) & (positions < self.length)).all()),
+                   "invalid absolute query positions")
+        result = None
+        for start in range(0, n, 128):
+            z = logits[start:start + 128].float()
+            top = z.topk(2, dim=-1).values
+            margin = top[:, 0] - top[:, 1]
+            # argmax has the same lower-ID tie break as the CUDA reduction.
+            active = (z.argmax(-1) < self.special) & (margin < self.tau)
+            if not bool(active.any()):
+                continue
+            index = active.nonzero(as_tuple=True)[0]
+            g = self.alpha * ((self.tau - margin[index]) / self.ramp).clamp(0, 1)
+            rows = index + start
+            dh = self._delta(x[rows].to(self.device, torch.float32), positions[rows.to(self.device)])
+            dh = dh.to(weight.device) * g[:, None]
+            dz = F.linear(dh.to(weight.dtype), weight[:self.special])
+            if result is None:
+                result = logits.clone()
+            result[rows, :self.special] = (z[index, :self.special] + dz.float()).to(base.dtype)
+        return base if result is None else result.view_as(base)
+
+
+def _hidden(args, kwargs):
+    # Many worker layers take integer positions before the hidden state.
+    for name in ("hidden_states", "input", "x"):
+        if isinstance(kwargs.get(name), Tensor):
+            return kwargs[name]
+    for value in args:
+        if isinstance(value, Tensor) and value.is_floating_point():
+            return value
+    raise ValueError("no hidden tensor in module inputs")
+
+
+class Adapter:
+    """Reversible eager hooks. No parameter is replaced or modified."""
+
+    def __init__(self, model: nn.Module, memory: EPCA, *, tap_module=None,
+                 head_module=None, tap_input=None, vllm=False):
+        self.model = model
+        self.memory = memory
+        self._tap_input = _hidden if tap_input is None else tap_input
+        self._pending = self._entry = None
+        self._removed = False
+        tap = _layer(model, memory.meta["tap"]) if tap_module is None else tap_module
+        head = model.lm_head if head_module is None else head_module
+        weight = getattr(head, "weight", None)
+        _check(isinstance(weight, Tensor) and weight.is_floating_point() and weight.ndim == 2
+               and weight.shape[0] >= memory.meta["vocab"] and weight.shape[1] == memory.hidden,
+               "a dense, unsharded lm_head.weight matching the manifest is required")
+        # Eager vLLM workers can bypass lm_head.forward and call a logits
+        # processor. Interpose at that boundary using the same pre-hook.
+        self._owner = model if vllm else head
+        self._name = "compute_logits" if vllm else "forward"
+        self._original = getattr(self._owner, self._name)
+        self._overridden = self._name in vars(self._owner)
+        _check(not hasattr(self._owner, "_epca_attached"), "adapter already attached")
+        self._receiver = nn.Module() if vllm else head
+
+        def project(*args, **kwargs):
+            base = self._original(*args, **kwargs)
+            if base is None or self.memory.alpha == 0:
+                return base
+            _check(isinstance(base, Tensor), "expected a dense logit tensor")
+            hidden, positions = _hidden(args, kwargs), self._positions
+            # Some workers prune hidden states inside compute_logits. Match
+            # their exact selection, including non-consecutive query rows.
+            if vllm and hidden.numel() // self.memory.hidden != base.numel() // base.shape[-1]:
+                metadata = kwargs.get("sampling_metadata", args[1] if len(args) > 1 else None)
+                if positions is None:
+                    indices = getattr(metadata, "selected_token_indices", None)
+                    _check(indices is not None, "supply absolute positions for pruned worker logits")
+                    positions = torch.as_tensor(indices, device=hidden.device) + self._start
+                indices = torch.as_tensor(positions, dtype=torch.long, device=hidden.device) - self._start
+                hidden = hidden.reshape(-1, self.memory.hidden).index_select(0, indices.flatten())
+            return self.memory.correct(hidden, base, head.weight, positions)
+
+        if vllm:
+            self._receiver.forward = project
+        self._tap_hook = tap.register_forward_hook(self._capture, with_kwargs=True)
+        self._pre_hook = self._receiver.register_forward_pre_hook(self._before, with_kwargs=True)
+        setattr(self._owner, self._name, self._receiver.__call__ if vllm else project)
+        self._owner._epca_attached = True
+
+    def _capture(self, module, args, kwargs, output):
+        if self.memory.alpha == 0:
+            return
+        _check(self._pending is not None, "call adapter.feed(input_ids) before the backbone")
+        tokens, decode, _ = self._pending
+        if not (decode and self.memory.prompt_bank):
+            self._entry = _tap(self._tap_input(args, kwargs), len(tokens), self.memory.hidden)
+        # A forward hook returning None cannot replace the backbone output.
+
+    def _before(self, module, args, kwargs):
+        if self.memory.alpha == 0:
+            self._pending = self._entry = None
+            return
+        _check(self._pending is not None, "missing token IDs at the output projection")
+        tokens, decode, self._positions = self._pending
+        self._start = self.memory.length
+        self.memory.append(tokens, self._entry, decode=decode)
+        self._pending = self._entry = None
+
+    def feed(self, input_ids, *, decode=False, positions=None):
+        """Bind only tokens in the next forward. positions are absolute query indices."""
+        _check(not self._removed and self._pending is None, "adapter removed or previous step unfinished")
+        self._pending = (_tokens(input_ids), decode, positions)
+
+    def finish_prefill(self):
+        """Commit a prefill chunk for which the worker skips compute_logits."""
+        _check(self._pending is not None and not self._pending[1], "no pending prefill")
+        self._before(None, (), {})
+
+    def __call__(self, input_ids: Tensor, *, decode=False, positions=None, **kwargs):
+        self.feed(input_ids, decode=decode, positions=positions)
+        return self.model(input_ids=input_ids, **kwargs)
+
+    @torch.inference_mode()
+    def generate(self, input_ids: Tensor, **kwargs):
+        """Start a fresh single-sequence Transformers generation with KV caching.
+
+        Bind the actual token slice chosen by prepare_inputs_for_generation,
+        including when the backbone computes logits only at the final position.
+        """
+        _check(not self._removed and self._name == "forward", "expected an attached Transformers model")
+        _check(input_ids.ndim == 2 and input_ids.shape[0] == 1 and kwargs.get("use_cache", True)
+               and kwargs.get("num_beams", 1) == 1 and kwargs.get("num_return_sequences", 1) == 1
+               and kwargs.get("past_key_values") is None, "expected one fresh, cached sequence")
+        self.reset()
+        kwargs["use_cache"] = True
+        prepare = self.model.prepare_inputs_for_generation
+        overridden = "prepare_inputs_for_generation" in vars(self.model)
+        first = True
+
+        @wraps(prepare)
+        def bind(*args, **options):
+            nonlocal first
+            inputs = prepare(*args, **options)
+            tokens = inputs.get("input_ids")
+            _check(tokens is not None, "generation requires input_ids at every step")
+            self.feed(tokens, decode=not first)
+            first = False
+            return inputs
+
+        self.model.prepare_inputs_for_generation = bind
+        try:
+            return self.model.generate(input_ids=input_ids, **kwargs)
+        finally:
+            if overridden:
+                self.model.prepare_inputs_for_generation = prepare
+            else:
+                delattr(self.model, "prepare_inputs_for_generation")
+
+    def snapshot(self) -> Prefix:
+        _check(self._pending is None, "finish the current step before caching")
+        return self.memory.snapshot()
+
+    def reset(self, **kwargs):
+        self._pending = self._entry = None
+        self.memory.reset(**kwargs)
+
+    def remove(self):
+        if not self._removed:
+            self._tap_hook.remove()
+            self._pre_hook.remove()
+            if self._overridden:
+                setattr(self._owner, self._name, self._original)
+            else:
+                delattr(self._owner, self._name)
+            if self._receiver is not self._owner:
+                # The worker proxy holds a closure over this adapter. Break
+                # the cycle immediately so Windows can release mapped files.
+                delattr(self._receiver, "forward")
+            delattr(self._owner, "_epca_attached")
+            self._removed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.remove()
+
+
+def attach(model: nn.Module, weights, egm, lut, *, tap_module=None, head_module=None,
+           tap_input=None, device=None, vllm=False, **settings) -> Adapter:
+    """Attach to an eager model. A custom tap_input(args, kwargs) must be read-only."""
+    head = model.lm_head if head_module is None else head_module
+    memory = EPCA(weights, egm, lut, device=device or head.weight.device, **settings)
+    return Adapter(model, memory, tap_module=tap_module, head_module=head,
+                   tap_input=tap_input, vllm=vllm)
+
+
+def attach_vllm(model: nn.Module, weights, egm, lut, **kwargs) -> Adapter:
+    """Attach inside an eager worker, before the engine invokes compute_logits."""
+    return attach(model, weights, egm, lut, vllm=True, **kwargs)
+
+
+def _frame(model, tokenizer, layer, case, hidden, stream):
+    split = {"train": 0, "val": 1}[case["split"]]
+    ids = case.get("input_ids")
+    if ids is None:
+        ids = tokenizer.encode(case["text"], add_special_tokens=False)
+    ids = _tokens(ids)
+    n = len(ids) - 1
+    _check(1 <= n <= 4096, "each document must have 2..4097 tokens")
+    prompt = case.get("prompt_len", 0)
+    _check(0 <= prompt <= n + 1, "invalid prompt length")
+    weights = np.asarray(case.get("weights", [1.0] * n), dtype="<f4")
+    _check(weights.shape == (n,) and np.isfinite(weights).all() and np.all(weights >= 0),
+           "invalid predictor weights")
+    states = {}
+
+    def capture(module, args, kwargs, output):
+        states["tap"] = _tap(_hidden(args, kwargs), n, hidden).cpu()
+
+    def final(module, args, kwargs):
+        x = _hidden(args, kwargs)
+        _check(x.numel() == n * hidden, "expected final state at each predictor")
+        states["final"] = x.detach().reshape(n, hidden).float().cpu().clone()
+
+    tap_handle = layer.register_forward_hook(capture, with_kwargs=True)
+    head_handle = model.lm_head.register_forward_pre_hook(final, with_kwargs=True)
+    try:
+        device = model.get_input_embeddings().weight.device
+        with torch.inference_mode():
+            model(input_ids=torch.tensor([ids[:-1]], device=device), use_cache=False)
+    finally:
+        tap_handle.remove()
+        head_handle.remove()
+    stream.write(struct.pack("<3I", split, len(ids), prompt))
+    stream.write(np.asarray(ids, dtype="<u4").tobytes())
+    stream.write(weights.tobytes())
+    for key in ("tap", "final"):
+        stream.write(states[key].numpy().astype("<f4", copy=False).tobytes())
+
+
+def _dump(args, stream):
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+
+    options = dict(local_files_only=True, trust_remote_code=args.trust_remote_code)
+    tokenizer = AutoTokenizer.from_pretrained(args.target_model, **options)
+    options["device_map"] = args.device
+    model = AutoModelForCausalLM.from_pretrained(args.target_model, torch_dtype="auto", **options)
+    model.eval()
+    layer = _layer(model, args.tap_layer)
+    with open(args.corpus, encoding="utf-8-sig") as file:
+        for line in file:
+            if line.strip():
+                _frame(model, tokenizer, layer, json.loads(line), args.hidden, stream)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Binary state capture for engram-graft dump")
+    parser.add_argument("command", choices=["dump"])
+    parser.add_argument("--target-model", required=True)
+    parser.add_argument("--corpus", required=True)
+    parser.add_argument("--tap-layer", type=int, default=13)
+    parser.add_argument("--hidden", type=int, required=True)
+    parser.add_argument("--device", default="auto")
+    parser.add_argument("--trust-remote-code", action="store_true")
+    args = parser.parse_args()
+    # Keep stdout binary even if an upstream model prints loading messages.
+    stream = sys.stdout.buffer
+    with contextlib.redirect_stdout(sys.stderr):
+        _dump(args, stream)
+
+
+if __name__ == "__main__":
+    main()
