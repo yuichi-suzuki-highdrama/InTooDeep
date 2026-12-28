@@ -1,4 +1,4 @@
-"""InTooDeep EPCA v2.1 / v3.1 / v3.2 reference adapter and optional training-state capture.
+"""InTooDeep EPCA v2.1 / v3.1 / v3.2 / v3.3 / v4.0 reference adapter and optional training-state capture.
 
 Use attach(model, weights, egm, lut) on a PyTorch causal LM with a linear
 output projection. Call adapter.feed(input_ids) before each forward. Use
@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 import copy
+import hashlib
 import json
 import math
 import os
@@ -50,27 +51,32 @@ def _tag(data: bytes) -> int:
 def _weights(path: Path, device: torch.device):
     with path.open("rb") as file:
         header = file.read(4096)
-        _check(len(header) == 4096 and header[:8] in (b"EPCAW001", b"EPCAW031", b"EPCAW032"), "bad .epca header")
+        _check(len(header) == 4096 and header[:8] in (b"EPCAW001", b"EPCAW031", b"EPCAW032", b"EPCAW033", b"EPCAW040"), "bad .epca header")
         (version, size, count, hidden, vocab, e, heads, width, value_width,
          buckets, nonlocal_heads, special, target_base, donor_base, shards,
          flags, tau, ramp, alpha, folded, eps, tap, lut_tag, table_tag) = struct.unpack_from(
             "<16I5fI2Q", header, 8
         )
-        v32 = header[:8] == b"EPCAW032"
+        prospective = header[:8] == b"EPCAW040"
+        selective = prospective or header[:8] == b"EPCAW033"
+        v32 = selective or header[:8] == b"EPCAW032"
+        threshold, power = struct.unpack_from("<fI", header, 2048) if selective else (0., 0)
+        _check(0 <= threshold <= 1 and power <= 2, "invalid selective gate settings")
         multi = v32 or header[:8] == b"EPCAW031"
         cap = opening = closing = 0
         layers = (tap,)
         if multi:
             second, third, cap, opening, closing = struct.unpack_from("<HHfII", header, 112)
             layers = (tap, second, third)
-            _check(version == (32 if v32 else 31) and size == 4096 and flags == 1
-                   and count in ((33, 34) if v32 else (19, 28))
+            _check(version == (40 if prospective else 33 if selective else 32 if v32 else 31) and size == 4096 and flags == 1
+                   and count in ((52, 53) if prospective else (39, 40) if selective else (33, 34) if v32 else (19, 28))
                    and tap < second < third and 0 <= cap <= 1 and
                    (not cap or ((v32 or count == 28) and opening != closing and max(opening, closing) < vocab)),
                    "invalid multi-tap manifest")
         else:
             _check((version, size, count) == (1, 4096, 17), "unsupported .epca version")
-        _check((heads, width, value_width, buckets, nonlocal_heads) == (8, 64, 256, 8, 4),
+        _check((heads, width, buckets, nonlocal_heads) == (8, 64, 8, 4)
+               and (value_width == 256 or (selective and value_width == 512)),
                "unsupported attention geometry")
         _check(0 < hidden <= 65536 and 1 < vocab <= 2**24 and 0 < special <= vocab
                and 0 < target_base <= vocab and 0 < donor_base <= 2**24
@@ -83,8 +89,8 @@ def _weights(path: Path, device: torch.device):
             ("F0", K, e), ("W_K0", J, e), ("F1", K, e), ("W_K1", J, e),
             ("U_K", J, hidden), ("b_K", 1, J), ("W_Q", J, hidden),
             ("gamma_Q", 1, J), ("gamma_K", 1, J), ("dist_bias", 8, 8),
-            ("sink_key", 8, 64), ("sink_bias", 1, 8), ("W_V1", K, J),
-            ("W_V2", J, K), ("W_g", 8, hidden), ("b_g", 1, 8),
+            ("sink_key", 8, 64), ("sink_bias", 1, 8), ("W_V1", value_width, J),
+            ("W_V2", J, value_width), ("W_g", 8, hidden), ("b_g", 1, 8),
             ("W_out", hidden, J),
         ]
         aliases = {}
@@ -101,11 +107,21 @@ def _weights(path: Path, device: torch.device):
         if v32:
             shapes.extend([("gamma_K_L", 1, J), ("W_V_L", J, J), ("gamma_V_L", 1, J),
                            ("b_L", 1, HEADS), ("lambda_L_logit", 1, 1)])
-            if count == 34:
+            if count in (34, 40, 53):
                 shapes.append(("order_gate_L", 1, 6))
+        if selective:
+            shapes.extend([("b_demand", 1, 1), ("W_demand", 16, hidden), ("b_demand_hidden", 1, 16),
+                           ("w_demand", 1, 19), ("w_coherence", 1, 12), ("b_coherence", 1, 1)])
+        b1_count = len(shapes)
+        if prospective:
+            shapes.extend([("W_ret", 128, 4*hidden), ("W_Q_0", J, hidden), ("gamma_Q_0", 1, J),
+                           ("W_g_0", 8, hidden), ("b_g_0", 1, 8), ("sink_key_0", 8, 64),
+                           ("sink_bias_0", 1, 8), ("W_rho_0", 8, hidden), ("b_rho_0", 1, 8),
+                           ("U_K_0_down", 16, 3*hidden), ("U_K_0_up", J, 16),
+                           ("gamma_K_0", 1, J), ("b_K_0", 1, J)])
         offset = 4096
         for i, (name, r, c) in enumerate(shapes):
-            spec = struct.unpack_from("<24sIIQQ", header, 128 + 48 * i)
+            spec = struct.unpack_from("<24sIIQQ", header, 128 + 48*i if i < b1_count else 2112 + 48*(i-b1_count))
             _check(spec == (name.encode().ljust(24, b"\0"), r, c, offset, 4 * r * c),
                    f"invalid .epca descriptor {name}")
             offset += 4 * r * c
@@ -121,8 +137,28 @@ def _weights(path: Path, device: torch.device):
                 hidden=hidden, vocab=vocab, site_dim=e, special=special, tap=tap,
                 donor_base=donor_base, target_base=target_base, lut_tag=lut_tag,
                 table_tag=table_tag, alpha=alpha, tau=tau, ramp=ramp, prompt_bank=bool(flags))
-    meta.update(version=version, order_gate=count == 34,
+    meta.update(version=version, order_gate=count in (34, 40, 53),
                 format="epca-ecphoric-v32-f32-le-row-major" if v32 else header[:8].decode())
+    if selective:
+        meta.update(format="epca-selective-v33-f32-le-row-major", d_v=value_width,
+                    fact_gate_threshold=threshold, fact_gate_power=power)
+    if prospective:
+        k, rho, threshold, n, rank, digest = struct.unpack_from("<IffII32s", header, 2056)
+        _check(k in (8, 16, 32) and 0 <= rho <= .25 and math.isfinite(threshold)
+               and 0 < n <= 32768 and rank == 128, "invalid prospective manifest")
+        cues = path.with_name("cues.bin")
+        _check(cues.stat().st_size == 16 + 528*n, "bad cues.bin length")
+        raw = cues.read_bytes()
+        _check(raw[:16] == struct.pack("<8sII", b"EPCART40", n, rank)
+               and hashlib.sha256(raw).digest() == digest, "bad cues.bin header or SHA-256")
+        grams = np.frombuffer(raw, "<u4", 4*n, 16).reshape(n, 4)
+        embeddings = np.frombuffer(raw, "<f4", n*rank, 16+16*n).reshape(n, rank)
+        _check((grams < donor_base).all() and len(np.unique(grams, axis=0)) == n
+               and np.isfinite(embeddings).all(), "invalid cue data")
+        weights["cue_grams"] = grams.astype(np.uint64)
+        weights["E_cue"] = torch.from_numpy(embeddings.copy()).to(device)
+        meta.update(format="epca-prospective-v40-f32-le-row-major", prospective_k=k, rho_0_cap=rho,
+                    tau_cue=threshold, cue_count=n, retriever_rank=rank, cues_sha256=digest.hex())
     return meta, weights
 
 
@@ -264,6 +300,7 @@ class Prefix:
     keys: Tensor
     values: Tensor
     live: Tensor
+    taps: Tensor | None = None
 
 
 class ThinkSelector:
@@ -323,9 +360,19 @@ class EPCA:
                  tau_margin=None, delta_margin=None, prompt_bank=None, shards=1,
                  rho_cap=None, first_refresh=64, refresh_every=128, think_scale=.75,
                  answer_scale=1., think_tau=None, think_rho_cap=None, local_scale=.5,
-                 continuation_enabled=False):
+                 continuation_enabled=False, prospective_k=None, prospective_rho=None):
         self.device = torch.device(device)
         self.meta, self.w = _weights(Path(weights), self.device)
+        self.k0, self.rho0 = 0, 0.
+        if self.meta["version"] == 40:
+            def override(name, value, default):
+                return value if value is not None else os.getenv(name, os.getenv("HY41_" + name, default))
+
+            k = float(override("EPCA_PROSPECTIVE_K", prospective_k, self.meta["prospective_k"]))
+            self.rho0 = float(override("EPCA_PROSPECTIVE_RHO", prospective_rho, self.meta["rho_0_cap"]))
+            _check(k.is_integer() and 0 <= k <= 32 and 0 <= self.rho0 <= .25, "invalid prospective override")
+            self.k0 = int(k)
+            self.cue_ids = {tuple(g): i for i, g in enumerate(self.w["cue_grams"])}
         self.tables = _Tables(Path(egm), Path(lut), self.meta)
         self.hidden = self.meta["hidden"]
         self.special = self.meta["special"]
@@ -381,6 +428,9 @@ class EPCA:
                "invalid prompt length")
         self.prompt_len = prompt_len or 0
         self.selector = ThinkSelector(self.tables.pad, self.first, self.every) if self.cap else None
+        self.b0, self.boundary = None, 0
+        self.tap_history = (torch.empty((0, 3, self.hidden), device=self.device)
+                            if self.k0 and self.rho0 else None)
         self.history = []
         self.ids = []
         self.last = (self.tables.pad,) * 4
@@ -395,6 +445,9 @@ class EPCA:
                "incompatible prefix cache class or checkpoint")
         n = len(prefix.ids) if reuse is None else reuse
         _check(0 <= n <= len(prefix.ids), "invalid prefix length")
+        if self.tap_history is not None:
+            _check(prefix.taps is not None and len(prefix.taps) >= n, "missing prefix tap history")
+            self.tap_history = prefix.taps[:n].clone()
         self.ids = list(prefix.ids[:n])
         self.length = self.frozen_read_limit = n
         self._tokens = self.ids.copy()
@@ -424,7 +477,8 @@ class EPCA:
         _check(self.alpha > 0 and len(self.ids) > 0, "no active prefix")
         n = len(self.ids)
         return Prefix(self._owner, self.namespace, tuple(self.ids),
-                      self.keys[:n].clone(), self.values[:n].clone(), self.live[:n].clone())
+                      self.keys[:n].clone(), self.values[:n].clone(), self.live[:n].clone(),
+                      None if self.tap_history is None else self.tap_history[:n].clone())
 
     def _project(self, x: Tensor, name: str) -> Tensor:
         weight = self.w[name]
@@ -478,6 +532,8 @@ class EPCA:
         self._tokens[start:] = tokens
         if len(self.keys) > start:
             idx = torch.tensor(path, device=self.device, dtype=torch.long) + start
+            if self.tap_history is not None and len(self.tap_history) > start:
+                self.tap_history = torch.cat((self.tap_history[:start], self.tap_history[idx]))
             for name in ("keys", "values", "live"):
                 data = getattr(self, name)
                 setattr(self, name, torch.cat((data[:start], data[idx])))
@@ -500,6 +556,8 @@ class EPCA:
             if self.multi:
                 _check(tap is not None and len(tap) == 3, "expected three tap planes")
                 entries = [_tap(t, len(tokens), self.hidden).to(self.device) for t in tap]
+                if self.tap_history is not None and (not decode or self.continuation_enabled):
+                    self.tap_history = torch.cat((self.tap_history, torch.stack(entries, 1)))
             else:
                 entry = _tap(tap, len(tokens), self.hidden).to(self.device)
         self._tokens.extend(tokens)
@@ -561,16 +619,24 @@ class EPCA:
             return pos - 1
         return start + self._parents[pos - start]
 
-    def _local(self, q, positions):
+    def _local(self, q, positions, features=False):
         # Reconstruct at most four tokens per selected predictor, including t.
         # No K/V, donor embeddings or local state are carried to the next step.
-        grams, keep = [], []
+        grams, keep, lengths = [], [], []
         for pos in positions.tolist():
             tokens = []
             while pos >= 0 and len(tokens) < 4:
                 tokens.append(self._tokens[pos])
                 pos = self._ancestry(pos)
             _, live, gram = self.tables.suffixes(tokens[::-1], (self.tables.pad,) * 4)
+            if features:
+                length = 0
+                for token in tokens:
+                    count = int(self.tables.count[token]) if 0 <= token < len(self.tables.count) else 0
+                    if not count:
+                        break
+                    length += count
+                lengths.append(min(length, 4))
             grams.append(gram)
             keep.append(live[-1])
         grams = np.asarray(grams, dtype=np.uint64)
@@ -589,6 +655,8 @@ class EPCA:
         v = _rms(F.linear(torch.cat(values, -1), w["W_V_L"]), w["gamma_V_L"])
         gate = torch.sigmoid((q * k).sum(-1) * .125 + w["b_L"])
         gate.masked_fill_(~torch.as_tensor(keep, device=self.device)[:, None], 0)
+        if features:
+            return v * gate[..., None], gate, gate.new_tensor(lengths)
         return v * (self.local_scale * w["lambda_L_logit"].sigmoid() * gate)[..., None]
 
     def _read_reason(self, x, pos):
@@ -609,7 +677,105 @@ class EPCA:
         trust = cap * torch.sigmoid(F.linear(x, w["W_rho"]) + w["b_rho"])
         return val * (gate * trust).unsqueeze(-1)
 
-    def _mix(self, x: Tensor, positions: Tensor) -> Tensor:
+    def _demand(self, x, top):
+        w = self.w
+        norm = x * torch.rsqrt(x.square().mean(-1, keepdim=True) + EPS)
+        hidden = F.silu(F.linear(norm, w["W_demand"], w["b_demand_hidden"][0]))
+        features = torch.cat((hidden, top[:, :1] - top[:, 1:], top), -1)
+        return F.linear(features, w["w_demand"], w["b_demand"][0]).sigmoid().flatten()
+
+    def _build_cues(self, hidden, positions):
+        end = self.prompt_len or self.frozen_read_limit
+        if self.tap_history is None or self.boundary == end or len(self.tap_history) < end:
+            return
+        last = (positions == end - 1).nonzero(as_tuple=True)[0]
+        if not len(last):
+            return
+        self.boundary, self.b0 = end, None
+        w = self.w
+        taps = self.tap_history[max(0, end-64):end].float().mean(0)
+        psi = torch.cat((taps.flatten(), hidden[last[0]].to(self.device, torch.float32)))
+        projection = F.linear(psi, w["W_ret"])
+        # Use the same four adjacent coordinates per warp lane and XOR reduction.
+        a = w["E_cue"].reshape(-1, 32, 4)
+        b = projection.view(32, 4)
+        z = torch.zeros_like(a[:, :, 0])
+        for j in range(4):
+            z = torch.addcmul(z, a[:, :, j], b[:, j])
+        for stride in (16, 8, 4, 2, 1):
+            z = z[:, :stride] + z[:, stride:]
+        scores = z[:, 0]
+        suffix, _, _ = self.tables.suffixes(self.ids[:end], (self.tables.pad,)*4)
+        seen = set()
+        length = 0
+        for token, gram in zip(self.ids, suffix):
+            n = int(self.tables.count[token]) if token < len(self.tables.count) else 0
+            length = min(4, length+n) if n else 0
+            for order in range(2, length+1):
+                idx = self.cue_ids.get(tuple(gram[:order]) + (self.tables.pad,)*(4-order))
+                if idx is not None:
+                    seen.add(idx)
+        if seen:
+            scores[list(seen)] = -torch.inf
+        ids = torch.argsort(scores, descending=True, stable=True)[:self.k0]
+        ids = ids[scores[ids] >= self.meta["tau_cue"]].tolist()
+        if not ids:
+            return
+        ctx = sum(F.linear(taps[i], w[f"U_K_tap_{i}"]) for i in range(3))
+        ctx += F.linear(F.linear(taps.flatten(), w["U_K_0_down"]), w["U_K_0_up"])
+        grams = w["cue_grams"][ids]
+        live = np.ones(len(ids), dtype=bool)
+        key, values = ctx + w["b_K_0"], []
+        for site in (0, 1):
+            x = self.tables.gather(site, grams, live, self.shuffle).to(self.device)
+            key = key + self._project(x, f"W_K{site}")
+            values.append(self._project(x, f"F{site}"))
+        v = torch.cat(values, -1)
+        v = v + F.linear(F.silu(F.linear(v, w["W_V1"])), w["W_V2"])
+        self.b0 = (_rms(key, w["gamma_K_0"]), v.reshape(-1, HEADS, WIDTH))
+
+    def _read_cues(self, x, positions):
+        w = self.w
+        keys, values = self.b0
+        q = _rms(F.linear(x, w["W_Q_0"]), w["gamma_Q_0"])
+        scores = torch.einsum("nhd,mhd->nhm", q, keys) * .125
+        sink = (q * w["sink_key_0"]).sum(-1) * .125 + w["sink_bias_0"]
+        prob = torch.softmax(torch.cat((sink[..., None], scores), -1), -1)[..., 1:]
+        gate = torch.sigmoid(F.linear(x, w["W_g_0"]) + w["b_g_0"])
+        trust = self.rho0 * torch.sigmoid(F.linear(x, w["W_rho_0"]) + w["b_rho_0"])
+        active = positions >= self.boundary-1
+        return (torch.einsum("nhm,mhd->nhd", prob, values)
+                * (gate * trust * active[:, None])[..., None]).flatten(1)
+
+    def _coherence(self, q, positions, prompt, mix, reasoning, demand):
+        w = self.w
+        if self.local_scale:
+            local, gate, lengths = self._local(q, positions, features=True)
+        else:
+            local = torch.zeros_like(mix)
+            gate = mix.new_zeros((len(mix), HEADS))
+            lengths = mix.new_zeros(len(mix))
+        trusted = mix - prompt
+
+        def energy(x):
+            return x.square().mean((1, 2))
+
+        def cosine(a, b):
+            return F.cosine_similarity(a.flatten(1), b.flatten(1))
+
+        avg, e = gate.mean(1), energy(mix)
+        relevance = avg + (1 - avg) * (e / (e + .04))
+        features = torch.stack(((lengths > 0).float(), lengths / 4, reasoning,
+                                energy(prompt).log1p(), energy(trusted).log1p(), energy(local).log1p(),
+                                cosine(prompt, trusted), cosine(prompt, local), cosine(trusted, local),
+                                avg, gate.square().mean(1), relevance), 1)
+        coherence = F.linear(features, w["w_coherence"], w["b_coherence"][0]).sigmoid().flatten()
+        prob = demand * coherence
+        gain = torch.where(prob >= self.meta["fact_gate_threshold"],
+                           prob.pow(self.meta["fact_gate_power"]) * relevance, 0.)
+        return (mix + self.local_scale * w["lambda_L_logit"].sigmoid() * local).flatten(1), gain
+
+    def _mix(self, x: Tensor, positions: Tensor, demand=None):
         w = self.w
         q = _rms(F.linear(x, w["W_Q"]), w["gamma_Q"])
         limit = self.frozen_read_limit
@@ -639,11 +805,20 @@ class EPCA:
         attended = torch.einsum("nhm,mhd->nhd", prob[:, :, 1:], self.values[:limit])
         gate = torch.sigmoid(F.linear(x, w["W_g"]) + w["b_g"])
         mix = attended * gate[..., None]
+        if demand is not None:
+            prompt, reasoning = mix.clone(), mix.new_zeros(len(mix))
         if self.cap:
             for i, pos in enumerate(positions.tolist()):
                 reason = self._read_reason(x[i:i+1], pos)
                 if reason is not None:
                     mix[i:i+1] += reason
+                    if demand is not None:
+                        reasoning[i] = 1
+        if demand is not None:
+            read, gain = self._coherence(q, positions, prompt, mix, reasoning, demand)
+            if self.b0 is not None:
+                read = read + self._read_cues(x, positions)
+            return read, gain
         if self.meta["version"] == 32 and self.local_scale:
             mix += self._local(q, positions)
         return mix.flatten(1)
@@ -679,6 +854,7 @@ class EPCA:
             positions = torch.as_tensor(positions, dtype=torch.long, device=self.device).reshape(-1)
             _check(len(positions) == n and bool(((positions >= 0) & (positions < self.length)).all()),
                    "invalid absolute query positions")
+        self._build_cues(x, positions)
         result = None
         for start in range(0, n, 128):
             z = logits[start:start + 128].float()
@@ -698,7 +874,21 @@ class EPCA:
             rows = index + start
             selected = x[rows].to(self.device, torch.float32)
             pos = positions[rows.to(self.device)]
-            if self.multi:
+            if self.meta["version"] >= 33:
+                demand = self._demand(selected, top[index].to(self.device))
+                first = demand >= self.meta["fact_gate_threshold"]
+                if not first.any():
+                    continue
+                mix, gain = self._mix(selected[first], pos[first], demand[first])
+                keep = gain > 0
+                if not keep.any():
+                    continue
+                accepted = first.nonzero(as_tuple=True)[0][keep].to(g.device)
+                index, rows = index[accepted], rows[accepted]
+                self.prepare(weight)
+                dz = F.linear(mix[keep], self.w["W_corr"][:self.special])
+                dz = dz.to(weight.device) * (g[accepted] * gain[keep].to(g.device))[:, None]
+            elif self.multi:
                 self.prepare(weight)
                 dz = F.linear(self._mix(selected, pos), self.w["W_corr"][:self.special])
                 dz = dz.to(weight.device) * g[:, None]
@@ -926,7 +1116,7 @@ def attach_vllm(model: nn.Module, weights, egm, lut, **kwargs) -> Adapter:
 
 
 def _frame(model, tokenizer, layer, case, hidden, stream):
-    split = {"train": 0, "val": 1}[case["split"]]
+    split = {"train": 0, "val": 1, "cal": 2}[case["split"]]
     ids = case.get("input_ids")
     if ids is None:
         ids = tokenizer.encode(case["text"], add_special_tokens=False)

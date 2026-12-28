@@ -14,6 +14,14 @@
 #define EPCA_TENSORS_P 19u
 #define EPCA_TENSORS_PR 28u
 #define EPCA_FORMAT_V32 "epca-ecphoric-v32-f32-le-row-major"
+#define EPCA_FORMAT_V33 "epca-selective-v33-f32-le-row-major"
+#define EPCA_FORMAT_V40 "epca-prospective-v40-f32-le-row-major"
+#define EPCA_CUE_META "EPCAMET1"
+#define EPCA_CUE_SHARD "EPCASHD1"
+#define EPCA_CUE_INVENTORY "EPCACUE1"
+#define EPCA_CUE_RUNTIME "EPCART40"
+#define EPCA_PROSPECTIVE_TENSORS 13u
+#define EPCA_GATE_TENSORS 6u
 #define EPCA_TENSORS_PRL 33u
 #define EPCA_TENSORS_PRL_ORDER 34u
 #define EPCA_PROMPT_BANK 1u
@@ -87,7 +95,7 @@ typedef struct EpcaManifest {
     float tau_margin, delta_margin, alpha, folded_scale, rms_eps;
     uint32_t tap_layer;
     uint64_t lut_tag, table_tag;
-    // EPCAW031 and EPCAW032. Zero padding in EPCAW001.
+    // EPCAW031 through EPCAW033. Zero padding in EPCAW001.
     uint16_t tap_1, tap_2;
     float rho_cap;
     uint32_t think_open, think_close;
@@ -109,11 +117,40 @@ typedef struct EpcaHeader {
     // may be zero), then gamma_K_L[1,J], W_V_L[J,J], gamma_V_L[1,J],
     // b_L[1,8], lambda_L_logit[1,1] and optionally order_gate_L[1,6].
     // Gate logits are site-major, then order 2,3,4. Apply sigmoid once.
-    EpcaTensor tensors[EPCA_TENSORS_PRL_ORDER];
-    uint8_t reserved[EPCA_HEADER_BYTES - 128 - EPCA_TENSORS_PRL_ORDER * 48];
+    // EPCAW033 appends b_demand, W_demand[16,H], b_demand_hidden[16],
+    // w_demand[19], w_coherence[12], b_coherence. Only W_V1/W_V2 use
+    // value_hidden (256 or 512) in place of K. Older payloads are unchanged.
+    EpcaTensor tensors[EPCA_TENSORS_PRL_ORDER + EPCA_GATE_TENSORS];
+    float fact_gate_threshold; // byte 2048
+    uint32_t fact_gate_power;  // 0, 1 or 2
+    // EPCAW040 retains the v33 descriptor area and gate offsets. The
+    // thirteen replicated tensors follow b_coherence in the payload.
+    uint32_t prospective_k;
+    float rho_0_cap, tau_cue;
+    uint32_t cue_count, retriever_rank;
+    uint8_t cues_sha256[32];
+    uint32_t padding;
+    EpcaTensor prospective[EPCA_PROSPECTIVE_TENSORS];
+    uint8_t reserved[EPCA_HEADER_BYTES - 2112 - EPCA_PROSPECTIVE_TENSORS * 48];
 } EpcaHeader;
 
 #if defined(__cplusplus)
+#include <array>
+namespace epca {
+inline constexpr int RetRank = 128, MaxCues = 32768;
+using Gram = std::array<int, 4>;
+struct Cue {
+    Gram gram;
+    uint32_t df;
+};
+struct CueHeader {
+    char magic[8];
+    uint32_t count, rank;
+    uint64_t lut_hash, weights[8];
+};
+static_assert(sizeof(Cue) == 20 && sizeof(CueHeader) == 88);
+static_assert(offsetof(EpcaHeader, prospective) == 2112);
+}
 #define EPCA_CHECK(expr) static_assert(expr, #expr)
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #define EPCA_CHECK(expr) _Static_assert(expr, #expr)
@@ -125,6 +162,7 @@ EPCA_CHECK(sizeof(EgmHeader) == EPCA_HEADER_BYTES);
 EPCA_CHECK(offsetof(EgmHeader, data_offset) == 304);
 EPCA_CHECK(sizeof(MatrixHeader) == 32 && sizeof(SequenceHeader) == 56);
 EPCA_CHECK(sizeof(EpcaManifest) == 128 && sizeof(EpcaTensor) == 48);
+EPCA_CHECK(offsetof(EpcaHeader, fact_gate_threshold) == 2048);
 EPCA_CHECK(sizeof(EpcaHeader) == EPCA_HEADER_BYTES);
 #undef EPCA_CHECK
 #endif

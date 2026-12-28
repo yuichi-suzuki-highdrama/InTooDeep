@@ -38,4 +38,8 @@ checkpoints/
 work/
 results/
 cuda/epca_train
+cuda/epca_v5_train
 cuda/test_epca
+cuda/epca_cue_inventory
+*.vmi5
+*.vmo5

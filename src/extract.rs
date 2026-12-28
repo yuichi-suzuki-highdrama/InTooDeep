@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -586,9 +586,349 @@ pub fn run(m: &ArgMatches) -> Result<Value> {
     Ok(report)
 }
 
+pub fn fit_file(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        path.join("sequences.bin")
+    } else {
+        path.into()
+    }
+}
+
+// Index record boundaries without materializing the four hidden-state planes.
+struct Record {
+    start: u64,
+    bytes: u64,
+    prompt: usize,
+    ids: Vec<u32>,
+}
+
+fn scan(
+    path: &Path,
+    header: &[u8; 56],
+    mut visit: impl FnMut(Record) -> Result<()>,
+) -> Result<usize> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let len = file.metadata()?.len();
+    let mut actual = [0; 56];
+    file.read_exact(&mut actual)?;
+    ensure!(actual == *header, "incompatible Fit cache");
+    let word = |v: &[u8]| u32::from_le_bytes(v[..4].try_into().unwrap());
+    let hidden = u64::from(word(&header[12..]));
+    let mut start = 56;
+    let mut count = 0;
+    while start < len {
+        let mut prefix = [0; 8];
+        file.read_exact(&mut prefix)?;
+        let n = word(&prefix) as usize;
+        let prompt = word(&prefix[4..]) as usize;
+        ensure!((2..=4097).contains(&n) && prompt <= n, "invalid Fit record");
+        let bytes = 8 + 4 * (n as u64 + (1 + 4 * hidden) * (n as u64 - 1));
+        ensure!(bytes <= len - start, "truncated Fit record");
+        let mut raw = vec![0; 4 * n];
+        file.read_exact(&mut raw)?;
+        let ids: Vec<_> = raw.chunks_exact(4).map(word).collect();
+        ensure!(
+            ids.iter().all(|&id| id < word(&header[16..])),
+            "invalid Fit token"
+        );
+        visit(Record {
+            start,
+            bytes,
+            prompt,
+            ids,
+        })?;
+        count += 1;
+        start += bytes;
+        file.seek(SeekFrom::Start(start))?;
+    }
+    Ok(count)
+}
+
+#[derive(Default)]
+struct Locked {
+    raw: HashSet<Vec<u32>>,
+    canonical: HashSet<Vec<u32>>,
+    held: HashSet<[u32; 16]>,
+}
+
+// Match visible prompt and answer content even if the reasoning span
+// changes, or the same content is split into different target tokens.
+fn normalized(ids: &[u32], lut: &[u8], special: u32, markers: (u32, u32)) -> Vec<u32> {
+    let mut out = vec![];
+    let mut tokens = ids.iter().copied();
+    while let Some(id) = tokens.next() {
+        if id == markers.0 && tokens.clone().any(|x| x == markers.1) {
+            tokens.find(|&x| x == markers.1);
+            continue;
+        }
+        if id >= special {
+            continue;
+        }
+        let at = id as usize * 16;
+        if let Some(entry) = lut
+            .get(at..at + 16)
+            .filter(|e| e[1] == 1 && (1..=4).contains(&e[0]))
+        {
+            for x in entry[4..].chunks_exact(3).take(entry[0] as usize) {
+                out.push(u32::from_le_bytes([x[0], x[1], x[2], 0]));
+            }
+        } else {
+            out.push(!id);
+        }
+    }
+    out
+}
+
+fn draw(seed: &mut u64) -> u64 {
+    *seed = seed.wrapping_add(0x9e3779b97f4a7c15);
+    let mut x = *seed;
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d049bb133111eb);
+    x ^ (x >> 31)
+}
+
+pub fn assemble_fit(m: &ArgMatches) -> Result<Value> {
+    let root = arg(m, "locked-prefix");
+    let out = arg(m, "out-dir");
+    let target = crate::number(m, "target-tokens") as usize;
+    let cap = crate::number(m, "max-shard-tokens") as usize;
+    ensure!(
+        target > 0 && (2..i32::MAX as usize).contains(&cap),
+        "invalid token limits"
+    );
+    let seed = crate::string(m, "seed").parse::<u64>()?;
+    let mut rng = seed;
+    let mut hdr = [0; 56];
+    File::open(fit_file(root))?.read_exact(&mut hdr)?;
+    ensure!(
+        &hdr[..12] == b"EPCASEQ3\x03\x00\x00\x00",
+        "expected EPCASEQ3 cache"
+    );
+    let special = u32::from_le_bytes(hdr[20..24].try_into()?);
+    let lut = if let Some(path) = m.get_one::<PathBuf>("lut") {
+        fs::read(path)?
+    } else {
+        let meta = json_file(&root.join("cache.json"))?;
+        fs::read(
+            root.join(meta["bridge"].as_str().context("missing bridge")?)
+                .join("target_to_donor_lut.bin"),
+        )?
+    };
+    ensure!(
+        tag(&lut).to_le_bytes() == hdr[40..48],
+        "incompatible Fit LUT"
+    );
+    let markers = (
+        crate::number(m, "think-open"),
+        crate::number(m, "think-close"),
+    );
+    ensure!(markers.0 != markers.1, "identical reasoning markers");
+    let mut sources = vec![];
+    for (kind, key) in [
+        ("general", "source"),
+        ("cot", "cot-source"),
+        ("negative", "negative-source"),
+    ] {
+        for dir in m.get_many::<PathBuf>(key).into_iter().flatten() {
+            ensure!(
+                dir.is_dir()
+                    && !matches!(
+                        dir.file_name().and_then(|v| v.to_str()),
+                        Some("val" | "cal")
+                    ),
+                "expected Fit cache root"
+            );
+            sources.push((kind, dir));
+        }
+    }
+    ensure!(!sources.is_empty(), "expected at least one source");
+    let mut locked = Locked::default();
+    let mut counts = [0; 3];
+    let mut held_counts = vec![0; sources.len()];
+    // Lock all validation sets before admitting anything, including from earlier sources.
+    for (i, dir) in std::iter::once(root)
+        .chain(sources.iter().map(|s| s.1.as_path()))
+        .enumerate()
+    {
+        for (split, sub) in ["", "cal", "val"].iter().enumerate() {
+            let path = dir.join(sub).join("sequences.bin");
+            if (i != 0 && split == 0) || ((split == 1 || i != 0) && !path.try_exists()?) {
+                continue;
+            }
+            let n = scan(&path, &hdr, |r| {
+                let canon = normalized(&r.ids, &lut, special, markers);
+                if split != 0 {
+                    for ids in [&r.ids, &canon] {
+                        locked
+                            .held
+                            .extend(ids.windows(16).map(|w| <[u32; 16]>::try_from(w).unwrap()));
+                    }
+                }
+                if !canon.is_empty() {
+                    locked.canonical.insert(canon);
+                }
+                locked.raw.insert(r.ids);
+                Ok(())
+            })?;
+            if i == 0 {
+                counts[split] = n;
+            } else {
+                held_counts[i - 1] += n;
+            }
+        }
+    }
+    let mut seen = Locked::default();
+    let mut scans = vec![];
+    let mut groups = vec![];
+    for (i, &(kind, dir)) in sources.iter().enumerate() {
+        let (mut exact, mut span, mut duplicate, mut invalid) = (0, 0, 0, 0);
+        let mut candidates = vec![];
+        scan(&fit_file(dir), &hdr, |r| {
+            let canon = normalized(&r.ids, &lut, special, markers);
+            if locked.raw.contains(&r.ids) || locked.canonical.contains(&canon) {
+                exact += 1;
+            } else if [&r.ids, &canon]
+                .iter()
+                .any(|ids| ids.windows(16).any(|w| locked.held.contains(w)))
+            {
+                span += 1;
+            } else if r.ids.len() > cap
+                || (kind == "cot" && (r.prompt == 0 || r.prompt >= r.ids.len()))
+            {
+                invalid += 1;
+            } else if !seen.raw.insert(r.ids.clone())
+                || (!canon.is_empty() && !seen.canonical.insert(canon))
+            {
+                duplicate += 1;
+            } else {
+                candidates.push((draw(&mut rng), r));
+            }
+            Ok(())
+        })?;
+        candidates.sort_by_key(|c| c.0);
+        scans.push(json!({"source":i,"bucket":kind,"held_out":held_counts[i],"locked_exact":exact,
+                         "held_out_span":span,"duplicate":duplicate,"invalid_length":invalid,"eligible":candidates.len()}));
+        groups.push(candidates);
+    }
+    let mut mass = vec![0; sources.len()];
+    let mut docs = vec![0; sources.len()];
+    let mut buckets = BTreeMap::new();
+    let mut selected = BTreeMap::<&str, Vec<(usize, Record)>>::new();
+    let mut total = 0;
+    while total < target {
+        let Some(i) = (0..groups.len())
+            .filter(|&i| !groups[i].is_empty())
+            .min_by_key(|&i| {
+                (
+                    buckets.get(sources[i].0).copied().unwrap_or(0usize),
+                    mass[i],
+                )
+            })
+        else {
+            break;
+        };
+        let (_, record) = groups[i].pop().unwrap();
+        let kind = sources[i].0;
+        mass[i] += record.ids.len();
+        docs[i] += 1;
+        *buckets.entry(kind).or_default() += record.ids.len();
+        total += record.ids.len();
+        selected.entry(kind).or_default().push((i, record));
+    }
+    ensure!(total > 0, "no eligible documents");
+    fs::create_dir_all(out)?;
+    ensure!(
+        fs::read_dir(out)?.next().is_none(),
+        "output directory must be empty"
+    );
+    let mut shards = vec![];
+    for (kind, group) in selected {
+        let mut pending = &group[..];
+        while !pending.is_empty() {
+            let mut tokens = 0;
+            let n = pending
+                .iter()
+                .take_while(|(_, r)| {
+                    if tokens + r.ids.len() > cap {
+                        return false;
+                    }
+                    tokens += r.ids.len();
+                    true
+                })
+                .count();
+            let (batch, rest) = pending.split_at(n);
+            pending = rest;
+            let name = format!("shard{:02}", shards.len());
+            write_file(&out.join(&name).join("sequences.bin"), |writer| {
+                writer.write_all(&hdr)?;
+                for (i, r) in batch {
+                    let mut file = File::open(fit_file(sources[*i].1))?;
+                    file.seek(SeekFrom::Start(r.start))?;
+                    let mut prefix = vec![0; 8 + r.ids.len() * 4];
+                    file.read_exact(&mut prefix)?;
+                    ensure!(
+                        prefix[..4] == (r.ids.len() as u32).to_le_bytes()
+                            && prefix[4..8] == (r.prompt as u32).to_le_bytes()
+                            && prefix[8..]
+                                .chunks_exact(4)
+                                .zip(&r.ids)
+                                .all(|(a, id)| a == id.to_le_bytes()),
+                        "Fit tokens changed"
+                    );
+                    writer.write_all(&prefix)?;
+                    let mut left = r.bytes - prefix.len() as u64;
+                    if kind == "negative" {
+                        let bytes = 4 * (r.ids.len() - 1);
+                        file.seek_relative(bytes as i64)?;
+                        writer.write_all(&vec![0; bytes])?;
+                        left -= bytes as u64;
+                    }
+                    ensure!(
+                        std::io::copy(&mut file.take(left), writer)? == left,
+                        "truncated shard"
+                    );
+                }
+                Ok(())
+            })?;
+            shards.push(json!({"name":name,"bucket":kind,"docs":n,"tokens":tokens,
+                "option":if kind=="cot" {"--cot-fit-prefix"} else {"--fit-prefix"}}));
+        }
+    }
+    let strata: Vec<_> = sources
+        .iter()
+        .enumerate()
+        .map(|(i, (kind, _))| {
+            json!({"bucket":kind,"source":i,
+        "tokens":mass[i],"docs":docs[i]})
+        })
+        .collect();
+    let audit = json!({"format":"epca-fit-audit-v1","seed":seed,"target_tokens":target,"max_shard_tokens":cap,
+        "tokens":total,"docs":docs.iter().sum::<usize>(),"sources":scans,"strata":strata,
+        "locked":{"fit":counts[0],"cal":counts[1],"val":counts[2]},"shards":shards,
+        "exact_overlap":0,"cal_val_span_overlap":0});
+    write_json(&out.join("fit_audit.json"), &audit)?;
+    Ok(audit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn canonical_overlap_ignores_reasoning_and_token_boundaries() {
+        let mut lut = [0u8; 48];
+        for (i, ids) in [&[5u8][..], &[7], &[5, 7]].iter().enumerate() {
+            let entry = &mut lut[i * 16..][..16];
+            entry[0] = ids.len() as u8;
+            entry[1] = 1;
+            for (j, id) in ids.iter().enumerate() {
+                entry[4 + 3 * j] = *id;
+            }
+        }
+        let key = |ids: &[u32]| normalized(ids, &lut, 10, (11, 12));
+        assert_eq!(key(&[0, 11, 0, 0, 12, 1]), key(&[2]));
+        assert_ne!(key(&[0, 11, 1]), key(&[0]));
+    }
 
     #[test]
     fn reference_primes_are_global() {

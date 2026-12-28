@@ -8,7 +8,7 @@ The reference pair is **DeepSeek V4.1 Flash** as donor (about 196.6 billion froz
 
 [Build and test](#build-and-test) · [Prepare and train](#prepare-and-train) · [Attach the adapter](#attach-the-adapter) · [Run a three-arm evaluation](#run-a-three-arm-evaluation) · [Reference results](#reference-results)
 
-## From EPCA v2.1 through v3.1 to v3.2
+## From EPCA v2.1 through v4.0 to v5.1
 
 The default **v2.1** adapter reads one layer input (L13). **v3.1** reads three (L11/21/31 on Hy4.1 Flash). Each tap is normalized to unit RMS per token and projected separately. Only the bank keys use those projections. The prompt query and head gates use just the final normalized state, `final_h`, in one hop. This keeps changes in intermediate activations during free `<think>` generation out of the query.
 
@@ -35,6 +35,26 @@ m_t = m_P,t + rho_t * m_R,t + (local_scale * lambda_L * gamma_t) * m_L,t
 ```
 
 `W_K e_t` sums both site projections and `||` concatenates their value projections. Each RMSNorm operates on 64 channels per head. The local read reuses the prompt query and keeps no local K/V history. It works during thinking and answering without a new layer tap. Set `local_scale=0` to skip local lookup and reduction and recover v3.1 logits bit for bit with the same shared weights. The hard margin and special-token safeguards still apply to the combined correction.
+
+### EPCA v3.3 and v4.0 · Utility-Supervised Gate & Prospective Semantic Bank B₀
+
+**v3.3** replaces the single flat margin threshold with a **two-stage utility-supervised gate**: a wide conformal outer margin envelope ($\tau = 3.75$) paired with a learned factual-demand and retrieval-coherence inner gate ($\theta = 0.50$). This keeps closed-world arithmetic, code and layout protected while opening on confident factual errors where the target’s base margin exceeded $2.40$, lifting unseen nonlocal entity-start Top-1 from **50.14%** (v3.2) to **53.84%**.
+
+**v4.0** breaks the surface-cue limitation of hash-addressed $N$-gram memory. Earlier versions could only retrieve donor $N$-grams whose tokens had already appeared in the prompt or committed `<think>` prefix. At the end of prompt prefill, **v4.0** projects the multi-tap semantic summary (`L11/21/31 + final_h`, $4H \to 128$, unit-normalized) against a Fit-only utility-mined inventory of **16,384** canonical donor cues (`< 0.1 ms` on GPU), retrieves the top-$K$ ($K=16$) **not-yet-mentioned** donor $N$-grams from the 196.6B table, and materializes an isolated **Prospective Bank `B₀`** (`rho_0_cap = 0.25`) before reasoning or answer decoding begins. During decode, `B₀` is queried alongside `B_P`, `B_R` and local completion with zero extra tensor-parallel collectives.
+
+### EPCA v5.1 · Late Sparse MLA Positionless Virtual Memory KV & Shared-Gumbel Coupling
+
+While **v4.0** reads external donor banks at the final logit head, **v5.1** ([`cuda/epca_vmem_v5.cuh`](cuda/epca_vmem_v5.cuh), [`cuda/epca_v5_train.cu`](cuda/epca_v5_train.cu), format `epca-vmem-v50-f32-le-row-major`) lets the frozen target model **think with retrieved memory inside its late Sparse MLA layers** (`L37` and `L41` on `Hy4.1 Flash`, plus draft `dfly.3` and `dfly.4`) without polluting the 64K Prefix KV Cache or disturbing early MoE routers (`L0..36`):
+
+1. **Positionless Decoupled-RoPE Virtual Capsules (`k_R = 0`).** In Multi-head Latent Attention (MLA), each absorbed head query `aq` (`576` floats) separates content (`512` floats) from decoupled RoPE (`64` floats). `virtual_mla_read` stores up to $M \le 16$ per-request virtual capsules $(k_j, v_j) \in \mathbb{R}^{512} \times \mathbb{R}^{512}$ in a CUDA-Graph-safe `DeviceState` side buffer with $k_{j,R} \equiv \mathbf{0}$, eliminating positional decay across multi-thousand-token `<think>` traces while leaving cached prefix KV rows untouched.
+2. **Independent Null-Sink Softmax & Radial L2 Clip.** Instead of mixing virtual capsules into the base MLA softmax denominator (which would dilute closed-world arithmetic attention), each head gates additive injection independently and bounds perturbation relative to the native MLA norm:
+
+$$
+u_{t,h} = \sigma\!\left(\operatorname{LSE}_j\!\left(\beta_h \frac{\langle q_{t,h,C}, k_j \rangle}{16} + \eta\,\pi_j\right) - b_{\mathrm{sink},h}\right), \qquad
+\Delta \ell_{t,h} = \alpha\,\gamma_h\,u_{t,h}\,\min\!\left(1,\, \frac{\rho_h \|\ell_{t,h}^{\mathrm{base}}\|_2}{\|v_{t,h}\|_2 + \varepsilon}\right) v_{t,h}.
+$$
+
+3. **Procedural `Skill Engram`, `Dream at L37 / Compile at L41`, and `DFly2.1` Shared-Gumbel Coupling.** `epca_v5_train` trains cohort-centered query keys and differential MLA latent values alongside a Cholesky-initialized Hindsight InfoNCE retriever ($12{,}288 \to 128$), cluster-SVD orthogonalized answer-free reasoning strategy capsules (`Skill Engram`), 2-hop anti-cliché Gumbel-MMR `CreativePrimitive` capsules at `L37` paired with trigger-promoted `SchemaLock` capsules at `L41 + dfly.4`, and a rank-16 `DFly` Shared-Gumbel Race Adapter. For stochastic speculative decoding ($T > 0, \text{top\_p} = 1$), `gumbel_race::perturb` couples draft and target token draws under identical non-overlapping `Philox2x32-10` Gumbel streams (`2 * (token + 1)`), preserving the exact target marginal distribution $\operatorname{softmax}(z^{\mathrm{target}}/T)$ with zero entropy distortion while raising daily `T=0.9` speculative acceptance to **48.8%**.
 
 ## Why read memory at the output?
 
@@ -134,7 +154,7 @@ cargo test
 cargo build --release
 ```
 
-On Linux, use GNU Make with a CUDA-compatible C++20 compiler.
+On Linux, use GNU Make with a CUDA-compatible C++20 compiler (SHA-256 verification is self-contained in C++20 with no OpenSSL dependency).
 
 ```bash
 make -C cuda -j
@@ -239,6 +259,40 @@ Use `dump --arch v32 --tap-layers 11,21,31` with the other dump options above an
 
 `--error-importance` multiplies CE on base errors at positive-weight positions. Use the sequence weights to select factual targets. The multiplier leaves KL, margin penalties and correct predictions unchanged. Optional `--order-gate` learns six sigmoid gains (sites 0 and 1 × orders 2, 3 and 4) on the local features. The default `--no-order-gate` preserves **1.0×** amplitude of the `SVD(Pi W_V)` basis. This was the strongest balanced setting with `local_scale=0.5`, the training and calibration scale. Run `calibrate` as above with the multi-tap cache and v3.2 weights.
 
+### Frozen v3.3 reader and prospective v4.0 bank
+
+Use an `EPCASEQ3` cache with separate `train`, `cal` and `val` documents. The optional `cal` split is stored in `cal/sequences.bin`. For older two-way caches the v4.0 tools reserve primary documents by hashing their zero-based ordinal (one bucket of eight, falling back to the last document if needed). For a preregistered run, separate Cal before fitting B1. Set `prompt_len` to the reasoning boundary or zero for prose. Prose windows start at target 8 and advance by 32 tokens.
+
+Run from the repository root. The inventory builder only needs a C++20 compiler (`make -C cuda epca_cue_inventory` or `cuda\build_windows.cmd --inventory-only`). Run `python tests/pipeline.py --host-check` after building the release CLI and the inventory builder to check split isolation and raw rank projections. The remaining stages require the CUDA build.
+
+```bash
+cli=./target/release/engram-graft
+cache=./work/multi
+bridge=./work/bridge
+bank=./work/epca_v40_prospective
+reader=./work/b1.epca
+"$cli" train --arm v33 --cache "$cache" --bridge "$bridge" \
+  --import-v32 ./work/epca_v32.epca --freeze-reader --out "$reader"
+"$cli" train --cache "$cache" --bridge "$bridge" --import-v33 "$reader" \
+  --stage0-ceilings --report "$bank/ceilings.json"
+"$cli" extract-cues --prefix "$cache" --lut "$bridge/target_to_donor_lut.bin" \
+  --out-dir "$bank" --max-cues 16384 --min-doc-freq 2
+for rank in {0..7}; do
+  "$cli" project-shard --rank "$rank" --tables ./work/donor_engram \
+    --import-v33 "$reader" --out-dir "$bank"
+done
+"$cli" merge-shards --out-dir "$bank"
+"$cli" train --cache "$cache" --bridge "$bridge" --arm v40 --import-v33 "$reader" \
+  --cue-inventory "$bank/cue_inventory.bin" --prospective-k 16 --tau-cue 0 \
+  --report "$bank/experiment.json" --out "$bank/adapter.epca"
+```
+
+Use identical supplemental Fit paths and reasoning marker IDs for extraction and training. Pass `--pad-id` to extraction if the donor pad differs from 2. Imports accept a file or a directory containing a single `.epca`. A raw `--rank-file` holds F then W_K for each site, row-major FP32, with that rank's columns in order 2, 3, 4. The trainer verifies all eight projection fingerprints, the LUT and the admitted document frequencies.
+
+Stage 0 measures per-token veto, amplitude and pathway ceilings on Val. Fit credits each cue by its NLL gain over frozen B1 after subtracting any positive shuffled gain. Cal selects the trust cap from 0, 0.0625, 0.125, 0.20 and 0.25. E and D must preserve top-1 hits, D must preserve NLL and E must improve NLL to enable `B₀`. The Val report pairs every arm with Base and compares `B'` through F with A. C also compares against `B'` and E against F. `B'` zeros both donor projections. D uses frequency-matched distractors. F shuffles only the prospective donor.
+
+Keep `adapter.epca` and its SHA-256-bound `cues.bin` together in a dedicated directory. `EPCAW040` stores the frozen selective reader and 13 additional tensors. `EPCART40` stores the canonical grams and 128-dimensional embeddings. Set the prompt length before chunked prefill and include the last prompt predictor in the logits call. CUDA and Python build `B₀` once at that boundary. Prefix snapshots keep raw tap history for reusing a prefix with a different suffix. Runtime overrides `EPCA_PROSPECTIVE_K` (`0–32`) and `EPCA_PROSPECTIVE_RHO` (`0–0.25`) take precedence over their `HY41_` aliases. Zero disables `B₀`.
+
 ### Files and interoperability
 
 [`include/epca_format.h`](include/epca_format.h) defines the little-endian, versioned C and C++ layout.
@@ -250,7 +304,7 @@ Use `dump --arch v32 --tap-layers 11,21,31` with the other dump options above an
 | `bridge/target_to_donor_lut.bin` or `bridge/hy41_to_ds1214_lut.bin` | Raw 16-byte `SubwordEntry` array, four packed 24-bit IDs per entry |
 | `bridge/anchors.bin` | `EPCAANC1` raw target/donor pairs. The trainer also reads `HY41ANC1`. |
 | `seq_cache/` | `target_head.bin`, `cache.json` and `sequences.bin` for each split. `EPCASEQ1` has one tap plane, `EPCASEQ3` has three. The final state follows. |
-| `*.epca` | 4 KiB header then row-major FP32 tensors. `EPCAW001` has 17 tensors, `EPCAW031` has 19 or 28 with reasoning. `EPCAW032` (`epca-ecphoric-v32-f32-le-row-major`) has 33 including the reasoning weights, or 34 with order gating. |
+| `*.epca` | 4 KiB header then row-major FP32 tensors. `EPCAW001` has 17 tensors, `EPCAW031` has 19 or 28 with reasoning. `EPCAW032` (`epca-ecphoric-v32-f32-le-row-major`) has 33 including the reasoning weights, or 34 with order gating. `EPCAW033` adds the two-stage utility gate, and `EPCAW040` (`epca-prospective-v40-f32-le-row-major`) adds the 13 prospective `B₀` tensors paired with `cues.bin` (`EPCART40`). |
 
 Keep the matching donor table, LUT and adapter together. The tags cover the LUT and table header. They help detect mismatched layouts and do not verify the full model payload.
 
@@ -347,6 +401,43 @@ In a second terminal, run the same cases first with the donor disabled, then wit
 `eval` separates `<think>…</think>` or `reasoning_content` from the visible answer and records completion, truncation, script diagnostics, latency and available token counts. A truncated partial hit does not count as a completed hit. `compare` checks the paired cases and decoding settings, reports wins, losses and ties, and computes the exact two-sided binomial sign test on discordant completed-hit outcomes. Review reports before sharing, as they include prompts and generated text.
 
 ## Reference results
+
+### EPCA v3.3 & v4.0 (Prospective Bank B₀) Six-Arm Counterfactual Evaluation & Native Engram Ablation
+
+Evaluated on the locked **1,241 unseen validation documents** (**51,549 tokens**, **6,988** `entity_start_nonlocal` tokens) using strictly Fit-only mined cues (`16,384` cues, zero Cal/Val document or 16-token span overlap; GPU top-32 cue scoring measured **0.084 ms**):
+
+| Arm / Generation | `entity_start_nonlocal` Top-1 (NLL) | Overall Top-1 (NLL) | Paired Comparison & Exact Two-Sided Sign Test |
+| --- | ---: | ---: | --- |
+| Base (`Hy4.1 Flash`, ungrafted) | 36.76% (4.7861) | 46.03% (3.5296) | Reference frozen backbone (native 63.5B Engram active) |
+| EPCA v2.1 (single-tap L13) | 40.35% | — | +3.59 pt over Base |
+| EPCA v3.1 (asymmetric L11/21/31 + `B_R`) | 48.18% (3.3632) | 48.63% | 879W / 81L vs Base |
+| EPCA v3.2 (ecphoric dual-pathway) | 50.14% (3.1802) | 49.06% (3.2023) | 999W / 64L vs Base |
+| **A · EPCA v3.3** (two-stage utility gate, $\tau=3.75, \theta=0.50$) | **53.84%** (3.0575) | **50.12%** (3.1742) | **2,230W / 126L** vs Base (doc NLL 1,073W / 11L) |
+| **B' · Oracle cues, zero donor** ($F_0 = F_1 = 0$) | 53.84% (3.0575) | 50.12% (3.1742) | **0W / 0L** vs A (`p = 1.00` — cue IDs alone carry zero gain without donor values) |
+| **C · Gold-excluded oracle future cues + real donor** ($K=16$) | 54.72% (3.0144) | 50.27% (3.1670) | 105W / 27L vs A (`p = 4.66e-12`) |
+| **D · DF-matched random cues + real donor** ($K=16$) | 53.96% (3.0411) | 50.18% (3.1709) | Frequency-matched distractor control |
+| **F · Learned v4.0 cues + shuffled DeepSeek donor** ($K=16$) | 53.79% (3.0529) | 50.12% (3.1734) | **28W / 24L** vs A (`p = 0.678` — null when donor rows are deranged) |
+| **E · EPCA v4.0 ($K=8$) + real 196.6B donor** | **55.29%** (2.9845) | **50.41%** (3.1608) | **211W / 58L** vs A (`p = 1.36e-21`); **206W / 62L** vs Shuffled F (`p = 3.12e-19`) |
+| **E · EPCA v4.0 ($K=16$) + real 196.6B donor** | **55.34% (2.9734)** | **50.45% (3.1587)** | **2,412W / 138L (17.5:1)** vs Base; **235W / 65L** vs A (`p = 9.41e-24`); **224W / 58L** vs Shuffled F (`p = 3.49e-24`, doc NLL `p = 3.71e-50`) |
+
+Notably, prospective semantic retrieval in **EPCA v4.0** ($55.34\%$) surpassed both retrospective Stage-0 single-step ceilings on frozen v3.3 (`veto_oracle` $54.72\%$ and `pathway_oracle` $54.95\%$, within $2.60\text{ pt}$ of the unconstrained `amplitude_oracle` $57.94\%$), proving that pre-activating unmentioned donor $N$-grams from semantic context unlocks strictly new parametric knowledge from the 196.6B DeepSeek table rather than merely re-weighting retrospective cues.
+
+**Target Native Engram Layer-by-Layer Ablation (`Hy4.1 Flash`, 63.5B across Layers 1, 11, 21, 31, Thinking `high`, ungrafted):** Disabling all four native Engram layers dropped `blind_fact34` from **32/34** to **28/34** and inflated average `<think>` length by **+30%** (`505.9 → 656.0` tokens) as the model compensated via longer chain-of-thought search, while closed-world arithmetic and character layout (`dress27`) stayed **16/16 (100%)**. Layer 31 carried the largest single-layer factual impact when muted (`32/34 → 31/34`), motivating EPCA’s non-destructive preservation of all four native Engram layers.
+
+### Live TP8 Generation: EPCA v4.0 + Philox Shared-Gumbel + EPCA v5.1 (`L37 + L41` Virtual Memory KV)
+
+Evaluated end-to-end on an eight-node TP8 Blackwell (`SM121a`) cluster with calibrated `DFly2.1` speculative tree verification (`EPCA` top candidate injected as speculative tree branch + strict adaptive history lookup + `Philox2x32-10` Shared-Gumbel coupling at `T=0.9, top_p=1.0, reasoning_effort=high`):
+
+| Suite / Metric | Base (`Hy4.1 Flash`) | `EPCA v4.0` + Shared-Gumbel | `EPCA v4.0 + v5.1` (`L37+L41` Virtual KV) | Key Observations |
+| --- | ---: | ---: | ---: | --- |
+| `blind97` factual holdout (97 items, Thinking `high`) | 95.9% (93/97) | **97.9% (95/97)** *(daily)*<br>**99.0% (96/97)** *(boost)* | **97.9% (95/97)** at **125.1 tok/s** | All-time high **96/97** at boost `alpha=3.333`; cuts errors 4 → 1 |
+| `blind_fact34` factual holdout (34 items, Thinking `high`) | 91.2% (31/34) | **97.1% (33/34)** | **97.1% (33/34)** at **122.5 tok/s** | **+5.9 pt** over Base right at daily `alpha=1.0` |
+| `novel45` long-tail factual + technical (45 items) | 31.1% (14/45) | **40.0% (18/45)** | *(v4.0 readout retained)* | **+8.9 pt** overall recall lift |
+| `wc2_skill_think` procedural reasoning (`Skill Engram`, 20 items, `T=0.9`) | — | 95.0% (19/20) · 2.42 s/item<br>*(292.7 `<think>` tok)* | **100.0% (20/20) · 2.25 s/item**<br>***(275.3 `<think>` tok, 128.3 tok/s)*** | **−6.3% matched `<think>` tokens**, **−7.2% to −9.1% wall-clock time** |
+| `wc3_creative_schema` lateral concept + strict JSON/TOML/WGSL/TS schema (16 items, `T=0.9`) | — | 25.0% · schema 62.5%<br>*(5.79 s/item, 108.8 tok/s)* | **62.5% · schema 81.3%**<br>***(5.04 s/item, 116.1 tok/s)*** | **+18.8 pt** schema validity, **−13.0% wall time**; at stronger `rho=0.094`, real beat shuffled **50.0% vs 31.3% (+18.8 pt)** |
+| `L37` One-Pulse Memory Carry Test (24 leak-free 2-hop items) | — | $M_{+4}=0.398,\; M_{+8}=0.400$ | **`L37` 1-pulse:** $M_{+4}=0.408,\; M_{+8}=0.412\text{–}0.428$<br>**`L41` 1-pulse:** $0.398 / 0.400$ *(0 carry)* | Single token pulse at `L37` shifts silent log-odds `+0.023..+0.041` over shuffled at `+4/+8` tok; `L41`-only has zero downstream MLA carry |
+| `dress27` strict character layout & arithmetic (16 items, `T=0.9`, Thinking `high`) | 100% (16/16) | **100% (16/16)** at **132.5 tok/s** | **100% (16/16)** at **137.6 tok/s** | Zero regressions; **+14.3 tok/s** faster than `v3.2` (`123.3 tok/s`) |
+| Daily 11-workload decode speed (`T=0.9, top_p=1.0, Thinking high`) | ~95 tok/s | **114.9 tok/s** *(48.8% accept)* | **112.1 tok/s** *(prose 88.9, doc_rewrite 151.7)* | `code_edit 171.2`, `tool_call 165.8–288.4`, `table 165.5`, `json 130.0–312.2`, `ja 80.5 tok/s`; 128K Cold Prefill **5,000 tok/s**, Warm Cache **0.079 s** (**1.66M eff tok/s**), 32K code decode **190.2 tok/s** |
 
 ### EPCA v3.2 on Hy 4.1 Flash + DeepSeek V4.1 Flash 1214
 

@@ -39,12 +39,13 @@ fn cli() -> Command {
     let cache = required("cache", "Sequence cache directory");
     let arch = opt(
         "arch",
-        "Adapter architecture (default v21 for dump, v21/v31 inferred for training, explicit v32)",
+        "Adapter architecture (default v21 for dump, v21/v31 inferred for training, explicit v32/v33/v40)",
     )
-    .value_parser(["v21", "v31", "v32"]);
+    .visible_alias("arm")
+    .value_parser(["v21", "v31", "v32", "v33", "v40"]);
     let taps = opt(
         "tap-layers",
-        "Three increasing layer indices for v31/v32 (default 11,21,31)",
+        "Three increasing layer indices for v31/v32/v33/v40 (default 11,21,31)",
     );
     let shards = opt("shards", "Donor projection partitions")
         .default_value("1")
@@ -52,6 +53,18 @@ fn cli() -> Command {
     let model = |s: &'static str| required(s, "Local donor checkpoint directory or tokenizer.json");
     let number = |s, desc| opt(s, desc).value_parser(value_parser!(u32));
     let switch = |s, desc| opt(s, desc).action(ArgAction::SetTrue);
+    let inventory = |name| {
+        Command::new(name)
+            .arg(
+                path("exe", "Host inventory builder").default_value(if cfg!(windows) {
+                    "./cuda/epca_cue_inventory.exe"
+                } else {
+                    "./cuda/epca_cue_inventory"
+                }),
+            )
+            .arg(required("out-dir", "Cue work directory"))
+            .arg(path("cues-meta", "Override cues_meta.bin"))
+    };
     Command::new("engram-graft")
         .about("InTooDeep — episodic prompt and local Engram cross-attention")
         .version(env!("CARGO_PKG_VERSION"))
@@ -72,8 +85,8 @@ fn cli() -> Command {
         .subcommand(Command::new("dump")
             .about("Capture contiguous frozen states or import an existing JSONL state dump")
             .arg(target).arg(required("donor-engram", "Directory produced by extract"))
-            .arg(bridge.clone()).arg(required("corpus", "JSONL documents with train and val splits"))
-            .arg(switch("states", "Import input_ids, tap (v21) or taps (v31/v32), and final_h without Python"))
+            .arg(bridge.clone()).arg(required("corpus", "JSONL documents with train, val and optional cal splits"))
+            .arg(switch("states", "Import input_ids, tap (v21) or taps (v31/v32/v33/v40), and final_h without Python"))
             .arg(arch.clone()).arg(taps.clone())
             .arg(number("tap-layer", "Zero-based read-only layer entry").default_value("13"))
             .arg(number("special-base", "First protected output ID (default 120000 or vocab size)"))
@@ -83,23 +96,72 @@ fn cli() -> Command {
             .arg(opt("device", "Transformers device map or device").default_value("auto"))
             .arg(switch("trust-remote-code", "Allow custom model code from your local checkpoint"))
             .arg(out_dir))
+        .subcommand(Command::new("assemble-fit")
+            .about("Sample whole EPCASEQ3 training documents with locked split and overlap checks")
+            .arg(required("locked-prefix", "Primary cache with train and held-out sequences"))
+            .arg(path("source", "General cache directory (repeatable)").action(ArgAction::Append))
+            .arg(path("cot-source", "Reasoning cache directory (repeatable)").action(ArgAction::Append))
+            .arg(path("negative-source", "Retention cache, force zero CE weights (repeatable)").action(ArgAction::Append))
+            .arg(number("target-tokens", "Target token count").required(true))
+            .arg(number("max-shard-tokens", "Token limit per shard").required(true))
+            .arg(opt("seed", "Deterministic sampling seed").default_value("714"))
+            .arg(number("think-open","Opening marker ID for overlap checks").default_value("120029"))
+            .arg(number("think-close","Closing marker ID for overlap checks").default_value("120030"))
+            .arg(path("lut", "Override target_to_donor_lut.bin from the locked cache"))
+            .arg(required("out-dir", "Empty output directory for shards and fit_audit.json")))
+        .subcommand(inventory("extract-cues")
+            .about("Rank canonical cues from Fit after locking Cal and Val")
+            .arg(required("prefix","Primary EPCASEQ3 cache").visible_alias("cache"))
+            .arg(required("lut","Target to donor LUT"))
+            .arg(path("fit-prefix","Extra Fit cache").action(ArgAction::Append))
+            .arg(path("cot-fit-prefix","Extra reasoning cache").action(ArgAction::Append))
+            .arg(number("think-open","Opening marker ID"))
+            .arg(number("think-close","Closing marker ID"))
+            .arg(number("pad-id","Donor padding ID (default 2)"))
+            .arg(number("max-cues","Inventory size limit").value_parser(value_parser!(u32).range(1..=32768)))
+            .arg(number("min-doc-freq","Minimum Fit document frequency").value_parser(value_parser!(u32).range(1..))))
+        .subcommand(inventory("project-shard")
+            .about("Project real and shuffled donor rows for one rank")
+            .arg(number("rank","Projection rank").required(true).value_parser(value_parser!(u32).range(0..8)))
+            .arg(required("tables","donor.egm or directory"))
+            .arg(path("import-v33","Selective adapter"))
+            .arg(path("import-v32","Ecphoric adapter"))
+            .arg(path("rank-file","Packed rank projection"))
+            .group(clap::ArgGroup::new("projection").required(true).args(["import-v33","import-v32","rank-file"])))
+        .subcommand(inventory("merge-shards").about("Merge all eight cue projection shards"))
         .subcommand(Command::new("train")
             .about("Fit the ridge bridge, factor W_V and train the adapter")
             .arg(exe.clone()).arg(cache.clone()).arg(bridge).arg(shards.clone())
             .arg(arch).arg(taps)
-            .arg(switch("order-gate", "Learn six local site/order gates (v32)").conflicts_with("no-order-gate"))
+            .arg(opt("gate-supervision", "Selective gate labels (v33)").value_parser(["utility","metadata"]).default_value("utility"))
+            .arg(number("gate-epochs", "Selective gate training passes").default_value("12"))
+            .arg(opt("d-v", "Value MLP width (v33)").value_parser(["256","512"]).default_value("512"))
+            .arg(opt("fact-gate-threshold", "Minimum demand times coherence").default_value("0"))
+            .arg(opt("fact-gate-power", "Exponent after thresholding").value_parser(["0","1","2"]).default_value("1"))
+            .arg(path("import-v33","Frozen selective .epca or directory").conflicts_with("import-v32"))
+            .arg(switch("stage0-ceilings","Report frozen reader ceilings"))
+            .arg(path("cue-inventory","Merged cue_inventory.bin"))
+            .arg(opt("prospective-k","Maximum retrieved cues").value_parser(["8","16","32"]))
+            .arg(opt("tau-cue","Minimum cue score").allow_negative_numbers(true))
+            .arg(path("report","Prospective experiment JSON").visible_alias("out-json"))
+            .arg(path("import-v32", "Initialize the reader from a matching v32 .epca"))
+            .arg(switch("freeze-reader", "Train only the gate").requires("import-v32").conflicts_with("joint"))
+            .arg(switch("joint", "Finish with four alternating gate and reader epochs"))
+            .arg(path("fit-prefix", "Additional Fit cache directory or sequences.bin").action(ArgAction::Append))
+            .arg(path("cot-fit-prefix", "Additional reasoning Fit cache (repeatable)").action(ArgAction::Append))
+            .arg(switch("order-gate", "Learn six local site/order gates (v32/v33)").conflicts_with("no-order-gate"))
             .arg(switch("no-order-gate", "Keep full local basis amplitude (v32 default)"))
-            .arg(opt("error-importance", "CE multiplier on weighted base errors (v32)").default_value("2.5"))
+            .arg(opt("error-importance", "CE multiplier on weighted base errors (v32/v33)").default_value("2.5"))
             .arg(opt("rho-cap","Maximum reasoning trust, 0 disables the bank").default_value("0"))
             .arg(number("think-open","Opening marker ID").default_value("120029"))
             .arg(number("think-close","Closing marker ID").default_value("120030"))
-            .arg(opt("margin-weight","v31/v32 hard rival loss coefficient").default_value("0.5"))
-            .arg(opt("margin-target","v31/v32 target margin gain").default_value("0.5"))
+            .arg(opt("margin-weight","v31/v32/v33 hard rival loss coefficient").default_value("0.5"))
+            .arg(opt("margin-target","v31/v32/v33 target margin gain").default_value("0.5"))
             .arg(number("epochs", "Training passes").default_value("24"))
             .arg(opt("lr", "AdamW learning rate").default_value("0.0003"))
             .arg(opt("kl-retain", "Base-hit KL coefficient").default_value("2.5"))
             .arg(opt("kl-shuf", "Shuffled KL coefficient").default_value("1.5"))
-            .arg(out.clone()))
+            .arg(out.clone().required(false).required_unless_present("stage0-ceilings")))
         .subcommand(Command::new("calibrate")
             .about("Select a margin and strength using held-out sequences")
             .arg(exe).arg(cache).arg(shards)
@@ -223,8 +285,10 @@ fn main() -> Result<()> {
     let (command, m) = args.subcommand().expect("required subcommand");
     let report = match command {
         "extract" => extract::run(m),
+        "assemble-fit" => extract::assemble_fit(m),
         "bridge" => bridge::run(m),
         "dump" => train::dump(m),
+        "extract-cues" | "project-shard" | "merge-shards" => train::inventory(command, m),
         "train" | "calibrate" => train::invoke(m, command == "calibrate"),
         "eval" => evaluate::run(m),
         "compare" => evaluate::compare(m),
@@ -289,6 +353,96 @@ mod tests {
                 "eval",
                 "compare"
             ]
+        );
+    }
+
+    #[test]
+    fn selective_options() {
+        let base = [
+            "in-too-deep",
+            "train",
+            "--cache",
+            "c",
+            "--bridge",
+            "b",
+            "--out",
+            "w",
+            "--arm",
+            "v33",
+            "--fit-prefix",
+            "a",
+            "--fit-prefix",
+            "b",
+            "--cot-fit-prefix",
+            "r",
+        ];
+        let parse = |extra: &[&str]| {
+            cli().try_get_matches_from(base.into_iter().chain(extra.iter().copied()))
+        };
+        let parsed = parse(&["--import-v32", "old.epca", "--freeze-reader"]).unwrap();
+        let m = parsed.subcommand().unwrap().1;
+        assert_eq!(string(m, "arch"), "v33");
+        assert_eq!(string(m, "gate-supervision"), "utility");
+        assert_eq!(m.get_many::<PathBuf>("fit-prefix").unwrap().len(), 2);
+        for invalid in [
+            &["--freeze-reader"][..],
+            &["--d-v", "128"],
+            &["--fact-gate-power", "3"],
+            &["--gate-supervision", "other"],
+            &["--import-v32", "x", "--freeze-reader", "--joint"],
+        ] {
+            assert!(parse(invalid).is_err());
+        }
+    }
+
+    #[test]
+    fn prospective_options() {
+        let base = [
+            "in-too-deep",
+            "train",
+            "--cache",
+            "cache",
+            "--bridge",
+            "bridge",
+            "--import-v33",
+            "reader",
+        ];
+        let parse = |opts: &[&str]| {
+            cli().try_get_matches_from(base.into_iter().chain(opts.iter().copied()))
+        };
+        assert!(parse(&["--stage0-ceilings", "--report", "diagnostics.json"]).is_ok());
+        assert!(
+            parse(&[
+                "--out",
+                "w.epca",
+                "--arm",
+                "v40",
+                "--cue-inventory",
+                "cue.bin",
+                "--prospective-k",
+                "32",
+                "--tau-cue",
+                "-1"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["--out", "w.epca", "--arm", "v40", "--prospective-k", "9"]).is_err());
+        assert!(parse(&["--out", "w.epca", "--import-v32", "other"]).is_err());
+        assert!(
+            cli()
+                .try_get_matches_from([
+                    "in-too-deep",
+                    "project-shard",
+                    "--rank",
+                    "8",
+                    "--tables",
+                    "t",
+                    "--rank-file",
+                    "p",
+                    "--out-dir",
+                    "o"
+                ])
+                .is_err()
         );
     }
 

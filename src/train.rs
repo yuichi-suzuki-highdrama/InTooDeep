@@ -5,6 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -74,8 +75,8 @@ fn relative_to(base: &Path, other: &Path) -> Result<PathBuf> {
 // Python sends binary frames on stdout. Both capture paths go through the
 // same bounds and finiteness checks before any cache file is published.
 struct Writer<'a> {
-    dst: [&'a mut dyn Write; 2],
-    counts: [u64; 2],
+    dst: [&'a mut dyn Write; 3],
+    counts: [u64; 3],
     hidden: u32,
     vocab: u32,
     layers: Vec<u32>,
@@ -84,7 +85,7 @@ struct Writer<'a> {
 impl Writer<'_> {
     fn accept(&mut self, split: u32, n: u32, prompt: u32, src: &mut impl Read) -> Result<()> {
         ensure!(
-            split <= 1 && (2..=4097).contains(&n) && prompt <= n,
+            split <= 2 && (2..=4097).contains(&n) && prompt <= n,
             "invalid document length or split"
         );
         let out = &mut self.dst[split as usize];
@@ -132,7 +133,8 @@ impl Writer<'_> {
             let split = match s.split.as_str() {
                 "train" => 0,
                 "val" => 1,
-                _ => bail!("expected train or val"),
+                "cal" => 2,
+                _ => bail!("expected train, cal or val"),
             };
             let n = s.input_ids.len();
             ensure!(
@@ -151,7 +153,7 @@ impl Writer<'_> {
             let planes = match self.layers.len() {
                 1 if s.taps.is_empty() => vec![s.tap],
                 3 if s.tap.is_empty() && s.taps.len() == 3 => s.taps,
-                _ => bail!("expected tap for v21 or three taps for v31 or v32"),
+                _ => bail!("expected tap for v21 or three taps for v31, v32, v33 or v40"),
             };
             for plane in planes.into_iter().chain([s.final_h]) {
                 ensure!(
@@ -223,11 +225,11 @@ impl Writer<'_> {
 pub fn dump(m: &ArgMatches) -> Result<Value> {
     let multi = m
         .get_one::<String>("arch")
-        .is_some_and(|s| s == "v31" || s == "v32");
+        .is_some_and(|s| matches!(s.as_str(), "v31" | "v32" | "v33" | "v40"));
     let layers = if multi {
         ensure!(
             m.value_source("tap-layer") != Some(clap::parser::ValueSource::CommandLine),
-            "use --tap-layers with v31 or v32"
+            "use --tap-layers with v31, v32, v33 or v40"
         );
         extract::tap_layers(
             m.get_one::<String>("tap-layers")
@@ -237,7 +239,7 @@ pub fn dump(m: &ArgMatches) -> Result<Value> {
     } else {
         ensure!(
             !m.contains_id("tap-layers"),
-            "use --arch v31 or v32 for --tap-layers"
+            "use --arch v31, v32, v33 or v40 for --tap-layers"
         );
         vec![number(m, "tap-layer")]
     };
@@ -290,13 +292,17 @@ pub fn dump(m: &ArgMatches) -> Result<Value> {
     }
     hdr.extend(lut_tag.to_le_bytes());
     hdr.extend(table_tag.to_le_bytes());
-    let mut counts = [0; 2];
+    let mut counts = [0; 3];
+    let cal_path = out.join("cal/sequences.bin");
+    let (cal_file, handle) = PendingFile::new(&cal_path)?;
+    let mut cal = std::io::BufWriter::new(handle);
+    cal.write_all(&hdr)?;
     write_file(&out.join("sequences.bin"), |train| {
         write_file(&out.join("val/sequences.bin"), |val| {
             train.write_all(&hdr)?;
             val.write_all(&hdr)?;
             let mut writer = Writer {
-                dst: [train, val],
+                dst: [train, val, &mut cal],
                 counts,
                 layers: layers.clone(),
                 hidden,
@@ -309,15 +315,23 @@ pub fn dump(m: &ArgMatches) -> Result<Value> {
             }
             counts = writer.counts;
             ensure!(
-                counts.iter().all(|&n| n > 0),
+                counts[..2].iter().all(|&n| n > 0),
                 "provide both train and val documents"
             );
+            cal.flush()?;
             Ok(())
         })
     })?;
+    drop(cal);
+    if counts[2] > 0 {
+        cal_file.publish()?;
+    }
     head.publish()?;
     let mut doc = json!({"format":format,"train":counts[0],"val":counts[1],"vocab":vocab,"hidden":hidden,
         "bridge":relative_to(out,bridge)?,"donor":relative_to(out,donor)?});
+    if counts[2] > 0 {
+        doc["cal"] = json!(counts[2]);
+    }
     if multi {
         doc["tap_layers"] = json!(layers);
     }
@@ -326,14 +340,33 @@ pub fn dump(m: &ArgMatches) -> Result<Value> {
 }
 
 fn verify(path: &Path, seq: &[u8; 56]) -> Result<Value> {
+    verify_payload(path, seq, &path.with_file_name("cues.bin"))
+}
+
+fn verify_payload(path: &Path, seq: &[u8; 56], cues: &Path) -> Result<Value> {
     let h = read_prefix::<4096>(path)?;
     let u = |i| word(&h, i);
     let f = |i| f32::from_bits(u(i));
     let (hidden, vocab, e) = (u(20), u(24), u(28));
     let multi = &seq[..8] == b"EPCASEQ3";
-    let v32 = u(8) == 32;
+    let prospective = u(8) == 40;
+    let selective = prospective || u(8) == 33;
+    let v32 = u(8) == 32 || selective;
+    let dv = u(40);
+    if selective {
+        ensure!(
+            matches!(dv, 256 | 512) && (0.0..=1.0).contains(&f(2048)) && u(2052) <= 2,
+            "invalid selective gate settings or d_v"
+        );
+    } else {
+        ensure!(dv == 256, "invalid legacy d_v");
+    }
     if multi {
-        let valid = if v32 {
+        let valid = if prospective {
+            &h[..8] == b"EPCAW040" && matches!(u(16), 52 | 53)
+        } else if selective {
+            &h[..8] == b"EPCAW033" && matches!(u(16), 39 | 40)
+        } else if v32 {
             &h[..8] == b"EPCAW032" && matches!(u(16), 33 | 34)
         } else {
             &h[..8] == b"EPCAW031" && u(8) == 31 && matches!(u(16), 19 | 28)
@@ -363,7 +396,7 @@ fn verify(path: &Path, seq: &[u8; 56]) -> Result<Value> {
             && e > 0
             && e <= 24 * 4096
             && e % 768 == 0
-            && [u(32), u(36), u(40), u(44), u(48)] == [8, 64, 256, 8, 4]
+            && [u(32), u(36), u(40), u(44), u(48)] == [8, 64, dv, 8, 4]
             && h[52..64] == seq[20..32]
             && matches!(u(64), 1 | 2 | 4 | 8)
             && u(68) <= 1
@@ -394,8 +427,8 @@ fn verify(path: &Path, seq: &[u8; 56]) -> Result<Value> {
         ("dist_bias", 8, 8),
         ("sink_key", 8, 64),
         ("sink_bias", 1, 8),
-        ("W_V1", 256, 512),
-        ("W_V2", 512, 256),
+        ("W_V1", dv, 512),
+        ("W_V2", 512, dv),
         ("W_g", 8, hidden),
         ("b_g", 1, 8),
         ("W_out", hidden, 512),
@@ -436,12 +469,44 @@ fn verify(path: &Path, seq: &[u8; 56]) -> Result<Value> {
             ("b_L", 1, 8),
             ("lambda_L_logit", 1, 1),
         ]);
-        if u(16) == 34 {
+        if matches!(u(16), 34 | 40 | 53) {
             shapes.push(("order_gate_L", 1, 6));
         }
     }
+    if selective {
+        shapes.extend([
+            ("b_demand", 1, 1),
+            ("W_demand", 16, hidden),
+            ("b_demand_hidden", 1, 16),
+            ("w_demand", 1, 19),
+            ("w_coherence", 1, 12),
+            ("b_coherence", 1, 1),
+        ]);
+    }
+    let b1 = shapes.len();
+    if prospective {
+        shapes.extend([
+            ("W_ret", 128, 4 * hidden),
+            ("W_Q_0", 512, hidden),
+            ("gamma_Q_0", 1, 512),
+            ("W_g_0", 8, hidden),
+            ("b_g_0", 1, 8),
+            ("sink_key_0", 8, 64),
+            ("sink_bias_0", 1, 8),
+            ("W_rho_0", 8, hidden),
+            ("b_rho_0", 1, 8),
+            ("U_K_0_down", 16, 3 * hidden),
+            ("U_K_0_up", 512, 16),
+            ("gamma_K_0", 1, 512),
+            ("b_K_0", 1, 512),
+        ]);
+    }
     for (i, (name, r, c)) in shapes.into_iter().enumerate() {
-        let pos = 128 + i * 48;
+        let pos = if i < b1 {
+            128 + i * 48
+        } else {
+            2112 + (i - b1) * 48
+        };
         let size = u64::from(r) * u64::from(c) * 4;
         let mut id = [0; 24];
         id[..name.len()].copy_from_slice(name.as_bytes());
@@ -477,19 +542,131 @@ fn verify(path: &Path, seq: &[u8; 56]) -> Result<Value> {
         left -= n as u64;
     }
     let mut result = json!({
-        "format": if v32 {"epca-ecphoric-v32-f32-le-row-major"} else if multi {"EPCAW031"} else {"EPCAW001"},
+        "format": if selective {"epca-selective-v33-f32-le-row-major"} else if v32 {"epca-ecphoric-v32-f32-le-row-major"} else if multi {"EPCAW031"} else {"EPCAW001"},
         "tensors":u(16),"bytes":offset,"shards":u(64),
         "tau_margin":f(72),"delta_margin":f(76),"alpha":f(80),"folded_scale":f(84)
     });
     if v32 {
-        result["magic"] = json!("EPCAW032");
-        result["order_gate"] = json!(u(16) == 34);
+        result["magic"] = json!(if selective { "EPCAW033" } else { "EPCAW032" });
+        if selective {
+            result["d_v"] = json!(dv);
+            result["fact_gate_threshold"] = json!(f(2048));
+            result["fact_gate_power"] = json!(u(2052));
+        }
+        result["order_gate"] = json!(matches!(u(16), 34 | 40 | 53));
+    }
+    if prospective {
+        let n = u(2068) as usize;
+        ensure!(
+            matches!(u(2056), 8 | 16 | 32)
+                && (0.0..=0.25).contains(&f(2060))
+                && f(2064).is_finite()
+                && (1..=32768).contains(&n)
+                && u(2072) == 128,
+            "invalid prospective manifest"
+        );
+        ensure!(
+            fs::metadata(cues)?.len() == 16 + 528 * n as u64,
+            "invalid cues.bin length"
+        );
+        let raw = fs::read(cues)?;
+        let digest = Sha256::digest(&raw);
+        ensure!(
+            &raw[..8] == b"EPCART40"
+                && word(&raw, 8) == n as u32
+                && word(&raw, 12) == 128
+                && digest[..] == h[2076..2108],
+            "invalid cues.bin or SHA-256 mismatch"
+        );
+        let mut seen = std::collections::HashSet::new();
+        ensure!(
+            raw[16..16 + n * 16]
+                .chunks_exact(16)
+                .all(|g| seen.insert(g) && g.chunks_exact(4).all(|x| word(x, 0) < u(60)))
+                && raw[16 + n * 16..]
+                    .chunks_exact(4)
+                    .all(|x| f32::from_bits(word(x, 0)).is_finite()),
+            "invalid cue payload"
+        );
+        result["magic"] = json!("EPCAW040");
+        result["format"] = json!("epca-prospective-v40-f32-le-row-major");
+        result["cue_count"] = json!(n);
+        result["retriever_rank"] = json!(128);
+        result["prospective_k"] = json!(u(2056));
+        result["rho_0_cap"] = json!(f(2060));
+        result["tau_cue"] = json!(f(2064));
+        result["cues_sha256"] = json!(format!("{digest:x}"));
     }
     if multi {
         result["rho_cap"] = json!(f(116));
         result["tap_layers"] = json!([u(92), u(112) & 65535, u(112) >> 16]);
     }
     Ok(result)
+}
+
+pub fn inventory(mode: &str, m: &ArgMatches) -> Result<Value> {
+    let mut command = Command::new(arg(m, "exe"));
+    command.arg(format!("--{mode}"));
+    for id in m.ids() {
+        let key = id.as_str();
+        if key == "exe" || key == "projection" {
+            continue;
+        }
+        if let Ok(Some(paths)) = m.try_get_many::<PathBuf>(key) {
+            for path in paths {
+                command.arg(format!("--{key}")).arg(path);
+            }
+        } else if let Ok(Some(n)) = m.try_get_one::<u32>(key) {
+            command.arg(format!("--{key}")).arg(n.to_string());
+        }
+    }
+    let output = command
+        .output()
+        .context("launch epca_cue_inventory, check --exe")?;
+    ensure!(
+        output.status.success(),
+        "inventory failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let dir = arg(m, "out-dir");
+    let path = match mode {
+        "extract-cues" => m
+            .get_one::<PathBuf>("cues-meta")
+            .cloned()
+            .unwrap_or_else(|| dir.join("cues_meta.bin")),
+        "project-shard" => dir.join(format!("cue_shard_r{}.bin", number(m, "rank"))),
+        _ => dir.join("cue_inventory.bin"),
+    };
+    let h = read_prefix::<88>(&path)?;
+    let count = word(&h, 8);
+    let (magic, rank, stride) = match mode {
+        "extract-cues" => (b"EPCAMET1", u32::MAX, 20),
+        "project-shard" => (b"EPCASHD1", number(m, "rank"), 8212),
+        _ => (b"EPCACUE1", u32::MAX, 8212),
+    };
+    ensure!(
+        &h[..8] == magic
+            && (1..=32768).contains(&count)
+            && word(&h, 12) == rank
+            && fs::metadata(&path)?.len() == 88 + u64::from(count) * stride,
+        "invalid inventory output"
+    );
+    Ok(json!({"file":path,"cue_count":count}))
+}
+
+fn adapter_file(path: &Path) -> Result<PathBuf> {
+    if !path.is_dir() {
+        return Ok(path.to_owned());
+    }
+    let mut found = None;
+    for entry in fs::read_dir(path)? {
+        let file = entry?.path();
+        if file.extension().is_some_and(|s| s == "epca") {
+            ensure!(found.is_none(), "ambiguous adapter directory");
+            found = Some(file);
+        }
+    }
+    found.context("missing .epca in import directory")
 }
 
 pub fn invoke(m: &ArgMatches, calibrate: bool) -> Result<Value> {
@@ -534,8 +711,62 @@ pub fn invoke(m: &ArgMatches, calibrate: bool) -> Result<Value> {
         bridge.join("anchors.bin"),
         donor.join("donor.egm"),
     ];
+    let stage0 = !calibrate && m.get_flag("stage0-ceilings");
+    let prospective =
+        !calibrate && (stage0 || m.get_one::<String>("arch").is_some_and(|v| v == "v40"));
+    let training = prospective && m.contains_id("cue-inventory");
+    if prospective {
+        ensure!(
+            multi
+                && (training || stage0)
+                && !m.get_flag("joint")
+                && (m.contains_id("import-v33") != m.contains_id("import-v32")),
+            "v40 requires one frozen import and --cue-inventory for training"
+        );
+        inputs.push(root.join("val/sequences.bin"));
+        inputs.push(root.join("cal/sequences.bin"));
+        if training {
+            inputs.push(arg(m, "cue-inventory").to_owned());
+        }
+        if let Some(path) = m.get_one::<PathBuf>("import-v33") {
+            let file = adapter_file(path)?;
+            ensure!(
+                verify(&file, &header)?["magic"] == "EPCAW033",
+                "expected v33 reader"
+            );
+            inputs.push(file);
+        }
+    } else if !calibrate {
+        for key in [
+            "import-v33",
+            "cue-inventory",
+            "prospective-k",
+            "tau-cue",
+            "report",
+        ] {
+            ensure!(!m.contains_id(key), "--{key} requires v40");
+        }
+    }
     if calibrate {
         inputs.push(arg(m, "weights").to_owned());
+    } else {
+        if let Some(path) = m.get_one::<PathBuf>("import-v32") {
+            ensure!(
+                verify(&adapter_file(path)?, &header)?["magic"] == "EPCAW032",
+                "expected v32 reader"
+            );
+            inputs.push(adapter_file(path)?);
+        }
+        for key in ["fit-prefix", "cot-fit-prefix"] {
+            for path in m.get_many::<PathBuf>(key).into_iter().flatten() {
+                let file = extract::fit_file(path);
+                ensure!(
+                    read_prefix::<56>(&file)? == header,
+                    "mismatched {key} cache"
+                );
+                inputs.push(file);
+            }
+        }
     }
     let check_output = |path: &Path| -> Result<()> {
         if let Ok(path) = path.canonicalize() {
@@ -561,16 +792,73 @@ pub fn invoke(m: &ArgMatches, calibrate: bool) -> Result<Value> {
         .arg("--shards")
         .arg(string(m, "shards"));
     let out = m.get_one::<PathBuf>("out").map(PathBuf::as_path);
-    let output = out.map(PendingFile::reserve).transpose()?;
+    let stage_only = prospective && !training;
+    let cues_path = out.map(|p| p.with_file_name("cues.bin"));
+    let mut cues = None;
+    let mut experiment = None;
+    if prospective {
+        let report = m
+            .get_one::<PathBuf>("report")
+            .cloned()
+            .or_else(|| {
+                out.map(|p| {
+                    if stage_only {
+                        p.to_owned()
+                    } else {
+                        p.with_extension("json")
+                    }
+                })
+            })
+            .context("specify --report or --out")?;
+        check_output(&report)?;
+        ensure!(
+            stage_only || (out != Some(&report) && Some(&report) != cues_path.as_ref()),
+            "use distinct report and weights paths"
+        );
+        experiment = Some(report);
+    }
+    let experiment_file = experiment
+        .as_deref()
+        .map(PendingFile::reserve)
+        .transpose()?;
+    if let Some(report) = &experiment_file {
+        command.arg("--report").arg(&report.tmp);
+        if stage0 {
+            command.arg("--stage0-ceilings");
+        }
+        for key in ["import-v33", "cue-inventory"] {
+            if let Some(path) = m.get_one::<PathBuf>(key) {
+                command.arg(format!("--{key}")).arg(path);
+            }
+        }
+        for key in ["prospective-k", "tau-cue"] {
+            if let Some(v) = m.get_one::<String>(key) {
+                ensure!(v.parse::<f32>()?.is_finite(), "invalid {key}");
+                command.arg(format!("--{key}")).arg(v);
+            }
+        }
+        if training {
+            let file = cues_path.as_deref().context("v40 training needs --out")?;
+            check_output(file)?;
+            let pending = PendingFile::reserve(file)?;
+            command.arg("--cues-out").arg(&pending.tmp);
+            cues = Some(pending);
+        }
+    }
+    let output = out
+        .filter(|_| !stage_only)
+        .map(PendingFile::reserve)
+        .transpose()?;
     if let Some(file) = &output {
         check_output(file.path)?;
         command.arg("--out").arg(&file.tmp);
     }
     let report_path;
     let mut report = None;
+    let mut selective_report = false;
     if calibrate {
         let weights = arg(m, "weights");
-        verify(weights, &header)?;
+        selective_report = verify(weights, &header)?["magic"] == "EPCAW033";
         let budget = string(m, "max-loss-rate").parse::<f64>()?;
         ensure!((0.0..=1.0).contains(&budget), "expected loss rate in [0,1]");
         report_path = m.get_one::<PathBuf>("report").cloned().unwrap_or_else(|| {
@@ -590,25 +878,82 @@ pub fn invoke(m: &ArgMatches, calibrate: bool) -> Result<Value> {
             .arg(budget.to_string());
         report = Some(file);
     } else {
-        let arch = m
-            .get_one::<String>("arch")
-            .map_or(if multi { "v31" } else { "v21" }, String::as_str);
+        let arch = m.get_one::<String>("arch").map_or(
+            if prospective {
+                "v40"
+            } else if multi {
+                "v31"
+            } else {
+                "v21"
+            },
+            String::as_str,
+        );
         ensure!(
             multi == (arch != "v21"),
             "architecture disagrees with cache"
         );
-        if arch == "v32" {
+        let explicit = |key| m.value_source(key) == Some(clap::parser::ValueSource::CommandLine);
+        if arch == "v33" || prospective {
+            let threshold = string(m, "fact-gate-threshold").parse::<f32>()?;
+            ensure!(
+                (0.0..=1.0).contains(&threshold),
+                "invalid fact gate threshold"
+            );
+            ensure!(
+                (1..=i32::MAX as u32 - 4).contains(&number(m, "gate-epochs")),
+                "invalid gate epochs"
+            );
+            for key in [
+                "gate-supervision",
+                "d-v",
+                "fact-gate-threshold",
+                "fact-gate-power",
+            ] {
+                command.arg(format!("--{key}")).arg(string(m, key));
+            }
+            command
+                .arg("--gate-epochs")
+                .arg(number(m, "gate-epochs").to_string());
+            if let Some(path) = m.get_one::<PathBuf>("import-v32") {
+                command.arg("--import-v32").arg(path);
+            }
+            for key in ["freeze-reader", "joint"] {
+                if m.get_flag(key) {
+                    command.arg(format!("--{key}"));
+                }
+            }
+        } else {
+            for key in [
+                "gate-supervision",
+                "gate-epochs",
+                "d-v",
+                "fact-gate-threshold",
+                "fact-gate-power",
+                "import-v32",
+                "freeze-reader",
+                "joint",
+            ] {
+                ensure!(!explicit(key), "--{key} requires --arm v33");
+            }
+        }
+        for key in ["fit-prefix", "cot-fit-prefix"] {
+            for path in m.get_many::<PathBuf>(key).into_iter().flatten() {
+                command.arg(format!("--{key}")).arg(extract::fit_file(path));
+            }
+        }
+        if matches!(arch, "v32" | "v33" | "v40") {
             let importance = string(m, "error-importance").parse::<f32>()?;
             ensure!(
                 importance.is_finite() && importance >= 0.,
                 "invalid error importance"
             );
+            if m.get_flag("order-gate") {
+                command.arg("--order-gate");
+            } else if m.get_flag("no-order-gate") || (!prospective && !m.contains_id("import-v32"))
+            {
+                command.arg("--no-order-gate");
+            }
             command
-                .arg(if m.get_flag("order-gate") {
-                    "--order-gate"
-                } else {
-                    "--no-order-gate"
-                })
                 .arg("--error-importance")
                 .arg(importance.to_string());
         } else {
@@ -617,7 +962,7 @@ pub fn invoke(m: &ArgMatches, calibrate: bool) -> Result<Value> {
                     && !m.get_flag("no-order-gate")
                     && m.value_source("error-importance")
                         != Some(clap::parser::ValueSource::CommandLine),
-                "local training options require --arch v32"
+                "local training options require --arch v32 or v33"
             );
         }
         if let Some(spec) = m.get_one::<String>("tap-layers") {
@@ -664,31 +1009,102 @@ pub fn invoke(m: &ArgMatches, calibrate: bool) -> Result<Value> {
         .context("launch epca_train, check --exe")?;
     ensure!(status.success(), "CUDA trainer failed ({status})");
     let mut result = match &output {
+        Some(file) if training => verify_payload(&file.tmp, &header, &cues.as_ref().unwrap().tmp)?,
         Some(file) => verify(&file.tmp, &header)?,
         None => json!({}),
     };
-    if !calibrate {
-        let v32 = m.get_one::<String>("arch").is_some_and(|s| s == "v32");
+    if let Some(report) = experiment_file {
+        let data = json_file(&report.tmp)?;
+        let val = &data["val"];
         ensure!(
-            v32 == result["order_gate"].is_boolean()
-                && (!v32 || result["order_gate"] == m.get_flag("order-gate")),
+            val["A_b1_frozen"]["tokens"].as_u64().is_some_and(|v| v > 0),
+            "missing B1 report"
+        );
+        if stage0 {
+            for key in ["veto_oracle", "amplitude_oracle", "pathway_oracle"] {
+                ensure!(val[key]["nll"].is_number(), "missing {key}");
+            }
+        }
+        if training {
+            ensure!(
+                result["magic"] == "EPCAW040"
+                    && data["cal"]["rho_0_cap"].as_f64().map(|v| v as f32)
+                        == result["rho_0_cap"].as_f64().map(|v| v as f32)
+                    && data["cal"]["prospective_k"] == result["prospective_k"],
+                "v40 report mismatch"
+            );
+            for key in [
+                "B_prime_oracle_cue_nodonor",
+                "C_oracle_cue_real_donor",
+                "D_noisy_cue_real_donor",
+                "E_v40_learned_real_donor",
+                "F_v40_learned_shuf_b0",
+            ] {
+                ensure!(
+                    val[key]["tokens"] == val["A_b1_frozen"]["tokens"]
+                        && val[key]["vs_A_b1_frozen"]["p"].is_number(),
+                    "missing {key}"
+                );
+            }
+        }
+        result["report"] = json!(report.path);
+        result["val"] = val.clone();
+        result["cal"] = data["cal"].clone();
+        if let Some(cue) = cues {
+            cue.publish()?;
+        }
+        report.publish()?;
+    } else if !calibrate {
+        let arch = m.get_one::<String>("arch").map(String::as_str);
+        let local = matches!(arch, Some("v32" | "v33"));
+        ensure!(
+            local == result["order_gate"].is_boolean()
+                && (arch == Some("v33")) == (result["magic"] == "EPCAW033")
+                && (!local
+                    || m.contains_id("import-v32")
+                    || result["order_gate"] == m.get_flag("order-gate")),
             "trainer returned a different architecture"
         );
+        if arch == Some("v33") {
+            ensure!(
+                result["d_v"] == string(m, "d-v").parse::<u32>()?
+                    && result["fact_gate_power"] == string(m, "fact-gate-power").parse::<u32>()?
+                    && result["fact_gate_threshold"].as_f64().map(|v| v as f32)
+                        == Some(string(m, "fact-gate-threshold").parse::<f32>()?),
+                "trainer returned different gate settings"
+            );
+            result["gate_supervision"] = json!(string(m, "gate-supervision"));
+            result["freeze_reader"] = json!(m.get_flag("freeze-reader"));
+        }
     }
     if let Some(file) = &report {
         let grid = json_file(&file.tmp)?;
         ensure!(
-            grid["tokens"].as_u64().is_some_and(|n| n > 0)
+            grid["fact_gate_power"].is_number() == selective_report
+                && grid["fact_gate_threshold"].is_number() == selective_report
+                && grid["tokens"].as_u64().is_some_and(|n| n > 0)
                 && grid["alpha"].as_f64().is_some_and(|v| v >= 0.0)
                 && grid["tau_margin"].as_f64().is_some_and(|v| v > 0.0)
-                && grid["grid"].as_array().is_some_and(|g| g.len() == 64
+                && grid["grid"].as_array().is_some_and(|g| g.len()
+                    == if selective_report { 1872 } else { 64 }
                     && g.iter().any(|r| r["feasible"] == true
-                        && r["alpha"] == grid["alpha"]
-                        && r["tau_margin"] == grid["tau_margin"])),
+                        && r["fact_gate_threshold"].as_f64().map(|v| v as f32)
+                            == grid["fact_gate_threshold"].as_f64().map(|v| v as f32)
+                        && r["fact_gate_power"] == grid["fact_gate_power"]
+                        && r["alpha"].as_f64().map(|v| v as f32)
+                            == grid["alpha"].as_f64().map(|v| v as f32)
+                        && r["tau_margin"].as_f64().map(|v| v as f32)
+                            == grid["tau_margin"].as_f64().map(|v| v as f32))),
             "invalid calibration report"
         );
         if output.is_some() {
-            for key in ["alpha", "tau_margin", "delta_margin"] {
+            for key in [
+                "alpha",
+                "tau_margin",
+                "delta_margin",
+                "fact_gate_threshold",
+                "fact_gate_power",
+            ] {
                 ensure!(
                     grid[key].as_f64().map(|v| v as f32) == result[key].as_f64().map(|v| v as f32),
                     "calibration report disagrees with weights for {key}"
@@ -697,6 +1113,11 @@ pub fn invoke(m: &ArgMatches, calibrate: bool) -> Result<Value> {
         }
         result["calibration"] = json!({"alpha":grid["alpha"],"tau_margin":grid["tau_margin"],
             "tokens":grid["tokens"],"report":file.path});
+        if selective_report {
+            for key in ["fact_gate_threshold", "fact_gate_power"] {
+                result["calibration"][key] = grid[key].clone();
+            }
+        }
     }
     if let Some(file) = output {
         file.publish()?;
@@ -712,10 +1133,10 @@ mod tests {
     use super::*;
     #[test]
     fn rejects_invalid_frames() {
-        let (mut a, mut b) = (Vec::new(), Vec::new());
+        let (mut a, mut b, mut c) = (Vec::new(), Vec::new(), Vec::new());
         let mut w = Writer {
-            dst: [&mut a, &mut b],
-            counts: [0; 2],
+            dst: [&mut a, &mut b, &mut c],
+            counts: [0; 3],
             hidden: 1,
             vocab: 3,
             layers: vec![13],
@@ -723,6 +1144,9 @@ mod tests {
         let mut data = vec![0; 20];
         data[8..12].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(w.accept(0, 2, 1, &mut data.as_slice()).is_err());
-        assert!(w.accept(2, 2, 1, &mut data.as_slice()).is_err());
+        assert!(w.accept(3, 2, 1, &mut data.as_slice()).is_err());
+        data.fill(0);
+        w.accept(2, 2, 1, &mut data.as_slice()).unwrap();
+        assert_eq!(w.counts, [0, 0, 1]);
     }
 }

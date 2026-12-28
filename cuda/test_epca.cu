@@ -248,7 +248,7 @@ struct Fixture {
     }
     ~Fixture() {
         error_code ec;
-        for (auto name : {"lut.bin", "donor.egm", "model.epca", "bad.epca"})
+        for (auto name : {"lut.bin", "donor.egm", "model.epca", "bad.epca", "cues.bin"})
             fs::remove(dir / name, ec);
         fs::remove(dir, ec);
     }
@@ -856,7 +856,68 @@ void test_v31(const Fixture &fixture, const Tables &t) {
                 for (int j = 0; j < Special; ++j)
                     want[i * V + j] += dz[i * V + j] * local.plan[i].scale;
         close_enough(linear, want, "v32 training/runtime parity");
+
+        auto selective = ecphoric;
+        selective.selective = true;
+        selective.bd = constant(1, 1, 0);
+        selective.demand = constant(16, H, 0);
+        selective.bh = constant(1, 16, 0);
+        selective.wd = constant(1, 19, 0);
+        selective.wc = constant(1, 12, 0);
+        selective.bc = constant(1, 1, 0);
+        meta.version = 33;
+        memcpy(meta.magic, "EPCAW033", 8);
+        meta.tensor_count += EPCA_GATE_TENSORS;
+        // d=.5, c=.5. Close at each stage separately and check signed zeros.
+        for (float theta : {.75f, .30f}) {
+            selective.threshold = theta;
+            save(file, meta, selective);
+            auto closed = run(true, true);
+            require(!memcmp(closed.data(), z.data(), z.size() * 4), "selective abstention");
+        }
+        selective.threshold = .25f;
+        selective.power = 2;
+        save(file, meta, selective);
+        auto active = run(false, true);
+        require(active != z, "selective reader did not open at equality");
+        close_enough(active, run(true, true), "selective graph and batch");
+        model.selective = true;
+        auto delta = mm(model.forward(batch, batch.real).delta, head, false, true).cpu();
+        model.selective = false;
+        want = z;
+        for (int i = 2; i < n; ++i)
+            if (!z[i * V])
+                for (int j = 0; j < Special; ++j)
+                    want[i * V + j] += delta[i * V + j] * local.plan[i].scale / 16;
+        close_enough(active, want, "selective training/runtime parity");
+
+        // Exercise both descriptor counts. A disabled B0 must recover the
+        // exact frozen reader, including the signed zeros on closed rows.
+        auto saved_rng = rng;
+        Inventory inv;
+        for (int i=0; i<12; ++i)
+            inv.cues.push_back({{10+i,42,2,2},1});
+        Prospective p(model,inv.size(),8,-100.f);
+        p.save(fixture.dir / "cues.bin",inv,selective);
+        meta.version = 40;
+        memcpy(meta.magic,"EPCAW040",8);
+        meta.tensor_count += EPCA_PROSPECTIVE_TENSORS;
+        save(file,meta,selective);
+        auto prospective = run(false,true);
+        close_enough(prospective,run(true,true),"B0 serial and tree");
+        close_enough(prospective,run(false,true,.5f,true),"B0 snapshot and continuation");
+        require(equal(active.begin(),active.begin()+(prompt-1)*V,prospective.begin()),"future cue leak");
+        if (!getenv("EPCA_PROSPECTIVE_RHO") && !getenv("HY41_EPCA_PROSPECTIVE_RHO") &&
+            !getenv("EPCA_PROSPECTIVE_K") && !getenv("HY41_EPCA_PROSPECTIVE_K")) {
+            require(prospective != active,"inactive B0");
+            selective.rho_0_cap = 0;
+            save(file,meta,selective);
+            require(active==run(false,true),"disabled B0 changed B1");
+        }
+        rng = saved_rng;
     }
+    cout << "PASS v4.0 roundtrip, prompt boundary, serial/tree and prefix reuse\n";
+    cout << "PASS v3.3 demand, coherence, conditional graph, threshold and power\n";
     cout << "PASS v3.2 roundtrip, zero scale, linear/tree alignment and continuation parity\n";
     m.rho_cap = 0;
     save(file, m, w);
@@ -909,13 +970,66 @@ void test_factorization() {
     require(ss > 0 && ss < energy * .4, "truncated SVD");
     cout << "PASS ridge and randomized SVD reconstruction\n";
 }
+void test_cue_host() {
+    require(hindsight_credit(.5,.75)==0 && hindsight_credit(.5,.125)==.375 &&
+            hindsight_credit(.5,-1)==.5 && hindsight_credit(-1,-2)==0, "counterfactual credit");
+    Gram g{4100,3000,1260,1200};
+    vector<Gram> grams;
+    cue_suffixes(cue_row(g),2,8192,[&](Gram q){grams.push_back(q);});
+    require(grams.size()==3 && grams.front()==Gram{4100,3000,2,2} && grams.back()==g &&
+            specificity(g,2,8192)>specificity(grams[1],2,8192),"cue suffixes");
+    require(!disjoint(g,entry({45,1260})) && !disjoint(g,entry({})) && disjoint(g,entry({502})),
+            "gold exclusion");
+    rt::Weights w;
+    w.grams = grams;
+    w.prospective_k = 2;
+    require(rt::cue_top(w,{1,1,2},{g})==vector<int>{0,1} &&
+            rt::cue_top(w,{-1,0,2},{})==vector<int>{2,1},"cue ties, threshold and seen mask");
+    auto sha = cue_digest(reinterpret_cast<const Byte *>("abc"),3);
+    require(sha[0]==0xba && sha[1]==0x78 && sha[31]==0xad,"SHA256");
+    cout << "PASS host cue formats, masking, gold exclusion, credit and SHA-256\n";
+}
+void test_cue_scores(bool bench) {
+    auto saved = rng;
+    rng.seed(40);
+    int n = bench ? MaxCues : 67;
+    auto x = normal(1,RetRank,.2f), e = normal(n,RetRank,.2f);
+    rng = saved;
+    M z(n,1);
+    auto run = [&]{rt::score_cues<<<(n+7)/8,256>>>(x.p,e.p,n,z.p);};
+    run();
+    close_enough(z.cpu(),mm(e,x,false,true).cpu(),"cue scores",1e-5f);
+    if (bench) {
+        auto start=chrono::steady_clock::now();
+        for (int i=0;i<100;++i) run();
+        CU(cudaDeviceSynchronize());
+        cout << n << " cue scores, " << chrono::duration<double,micro>(chrono::steady_clock::now()-start).count()/100
+             << " us per pass\n";
+    }
+    // With one zero key and a zero sink the attention mass, read gate
+    // and trust sigmoid are each 1/2. Earlier prompt positions stay frozen.
+    M zero=constant(2,J,0), ones=constant(2,J,1), mix=constant(2,J,1);
+    rt::Attention a{zero.p,ones.p,zero.p,nullptr,zero.p,zero.p,zero.p,mix.p};
+    rt::attend<<<2,256>>>({zero.p,ones.p,nullptr},a,1,0,nullptr,0,nullptr,zero.p,zero.p,.25f,1);
+    auto y=mix.cpu();
+    for (int i=0;i<2*J;++i) require(y[i]==(i<J ? 1.f : 1.03125f),"bounded prompt-end read");
+    cout << "PASS prospective scores and bounded read\n";
+}
 } // namespace epca::tests
 
 int main(int argc, char **argv) try {
     using namespace epca;
     using namespace epca::tests;
+    if (argc==2 && string(argv[1])=="--host-check") {
+        test_cue_host();
+        return 0;
+    }
     Context device;
-    if (argc == 8 && std::string(argv[1]) == "--forward") {
+    if (argc==2 && string(argv[1])=="--bench-cues") {
+        test_cue_scores(true);
+        return 0;
+    }
+    if ((argc == 8 || argc == 9) && std::string(argv[1]) == "--forward") {
         // Export actual Session logits for an independent PyTorch comparison.
         Tables tables(argv[3], argv[4]);
         fit::Corpus data(argv[5], tables);
@@ -926,6 +1040,15 @@ int main(int argc, char **argv) try {
         stream.exceptions(std::ios::badbit | std::ios::failbit);
         for (const auto &doc : data.docs) {
             Session session(argv[2], argv[3], argv[4], doc.n);
+            if (argc == 9) {
+                auto cfg = profile(session.settings());
+                std::string mode = argv[8];
+                require(mode == "--base" || mode == "--shuffle", "invalid control");
+                cfg.shuffle = mode == "--shuffle";
+                if (mode == "--base")
+                    cfg.alpha = 0;
+                session.begin(cfg);
+            }
             require(doc.prompt <= doc.n, "test prompt must end at a predictor");
             session.set_prompt_length(doc.prompt);
             auto hidden = doc.final_state();
@@ -952,6 +1075,8 @@ int main(int argc, char **argv) try {
         stream.close();
         return 0;
     }
+    test_cue_host();
+    test_cue_scores(false);
     test_stride();
     test_plan();
     bool regressions = argc == 2 && std::string(argv[1]) == "--regressions";

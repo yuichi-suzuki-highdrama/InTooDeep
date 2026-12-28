@@ -20,7 +20,16 @@ struct Options {
     fs::path cache, head, bridge, donor, out, weights, report;
     int shards = 1, epochs = 24;
     float lr = 3e-4f, kl_shuf = 1.5f, kl_retain = 2.5f;
-    string arch, taps;
+    string arch, taps, supervision = "utility";
+    fs::path import_v32, import_v33, inventory, cues_out;
+    bool ceilings = false;
+    int prospective_k = 16;
+    float tau_cue = 0;
+    bool prospective() const { return ceilings || arch == "v40"; }
+    vector<pair<fs::path, bool>> supplements;
+    int dv = K, gate_epochs = 12, power = 1;
+    float threshold = 0;
+    bool freeze = false, joint = false, explicit_order = false;
     bool order_gate = false;
     float error_importance = 2.5f;
     int think_open = 120029, think_close = 120030;
@@ -30,9 +39,18 @@ struct Options {
         set<string> seen;
         for (int i = 1; i < argc;) {
             string key = argv[i++];
-            require(seen.insert(key).second, "duplicate " + key);
+            if (key == "--arm")
+                key = "--arch";
+            bool extra = key == "--fit-prefix" || key == "--cot-fit-prefix";
+            require(seen.insert(key).second || extra, "duplicate " + key);
+            if (key == "--stage0-ceilings") { ceilings = true; continue; }
+            if (key == "--freeze-reader" || key == "--joint") {
+                (key == "--joint" ? joint : freeze) = true;
+                continue;
+            }
             if (key == "--order-gate" || key == "--no-order-gate") {
                 require(seen.insert("order").second, "conflicting order gates");
+                explicit_order = true;
                 order_gate = key == "--order-gate";
                 continue;
             }
@@ -41,6 +59,25 @@ struct Options {
             size_t used = v.size();
             if (key == "--arch")
                 arch = v;
+            else if (extra)
+                supplements.emplace_back(v, key == "--cot-fit-prefix");
+            else if (key == "--import-v33") import_v33 = adapter_file(v);
+            else if (key == "--cues-out") cues_out = v;
+            else if (key == "--cue-inventory") inventory = v;
+            else if (key == "--prospective-k") prospective_k = stoi(v,&used);
+            else if (key == "--tau-cue") tau_cue = stof(v,&used);
+            else if (key == "--import-v32")
+                import_v32 = adapter_file(v);
+            else if (key == "--d-v")
+                dv = stoi(v, &used);
+            else if (key == "--gate-epochs")
+                gate_epochs = stoi(v, &used);
+            else if (key == "--gate-supervision")
+                supervision = v;
+            else if (key == "--fact-gate-threshold")
+                threshold = stof(v, &used);
+            else if (key == "--fact-gate-power")
+                power = stoi(v, &used);
             else if (key == "--tap-layers")
                 taps = v;
             else if (key == "--error-importance")
@@ -85,14 +122,34 @@ struct Options {
                 throw runtime_error("unknown argument " + key);
             require(!v.empty() && used == v.size(), "invalid " + key);
         }
-        require(arch == "v32" || (!seen.count("order") && !seen.count("--error-importance")),
-                "local training options require --arch v32");
+        if (prospective()) {
+            require((arch.empty() || arch=="v33" || arch=="v40") && !joint && weights.empty() &&
+                    import_v33.empty()!=import_v32.empty() && (ceilings || !inventory.empty()) &&
+                    (prospective_k==8 || prospective_k==16 || prospective_k==32) && isfinite(tau_cue),
+                    "v40 requires one frozen v32/v33 import and K=8,16,32");
+            if (report.empty()) report = out.string()+".json";
+            if (out.empty() && !inventory.empty()) out = report.parent_path()/"epca_v40_prospective.epca";
+            require(report != out, "use distinct weights and report paths");
+        } else require(import_v33.empty() && inventory.empty() && !seen.count("--prospective-k") &&
+                       !seen.count("--tau-cue"), "prospective flags require v40");
+        bool selective = arch == "v33" || prospective();
+        for (auto key : {"--freeze-reader", "--joint", "--gate-supervision", "--gate-epochs", "--import-v32",
+                         "--d-v", "--fact-gate-threshold", "--fact-gate-power"})
+            require(!seen.count(key) || (selective && weights.empty()), string(key) + " requires --arm v33");
+        if (selective && !seen.count("--d-v"))
+            dv = J;
+        require((dv == K || dv == J) && threshold >= 0 && threshold <= 1 && power >= 0 && power <= 2 &&
+                    (supervision == "utility" || supervision == "metadata") && gate_epochs > 0 &&
+                    gate_epochs <= INT_MAX - 4 && (!freeze || (!joint && !import_v32.empty())),
+                "invalid selective training options");
+        require(selective || arch == "v32" || (!seen.count("order") && !seen.count("--error-importance")),
+                "local training options require --arch v32 or v33");
         require(isfinite(error_importance) && error_importance >= 0, "invalid error importance");
         require(cap >= 0 && cap <= 1 && isfinite(margin_target + margin_weight) && margin_target >= 0 &&
                     margin_weight >= 0,
                 "invalid margin or trust cap");
         require(!cache.empty() && !head.empty() && !bridge.empty() && !donor.empty() &&
-                    (weights.empty() ? !out.empty() : !report.empty()) && valid_shards(shards) &&
+                    (weights.empty() ? (!out.empty() || ceilings) : !report.empty()) && valid_shards(shards) &&
                     epochs > 0 && isfinite(lr) && lr > 0 && isfinite(kl_shuf) && kl_shuf >= 0 &&
                     isfinite(kl_retain) && kl_retain >= 0 && max_loss_rate >= 0 && max_loss_rate <= 1,
                 "use --grad-check or --cache FILE --head FILE --bridge DIR --donor DIR "
@@ -277,48 +334,7 @@ struct Basis {
     }
 };
 
-struct Doc {
-    int n, prompt;
-    const int *tokens;
-    const float *weights, *tap, *hidden;
-    M final_state() const {
-        M x(n, width);
-        CU(cudaMemcpy(x.p, hidden, x.count * 4, cudaMemcpyHostToDevice));
-        return x;
-    }
-    int width;
-};
-
-struct Corpus {
-    Mapping file;
-    SequenceHeader h{};
-    vector<Doc> docs;
-    explicit Corpus(const fs::path &path, const Tables &t) : file(path) {
-        require(file.size >= sizeof(h), "truncated sequence cache");
-        h = field<SequenceHeader>(file.p);
-        check_pair(h, t);
-        size_t off = sizeof(h);
-        while (off < file.size) {
-            require(file.size - off >= 8, "truncated document");
-            int len = field<int>(file.p + off), prompt = field<int>(file.p + off + 4);
-            off += 8;
-            require(len >= 2 && len <= 4097 && prompt >= 0 && prompt <= len, "document length");
-            int n = len - 1;
-            size_t bytes = 4ull * (len + n + (h.version + 1ull) * n * h.hidden);
-            require(bytes <= file.size - off, "truncated states");
-            auto ids = reinterpret_cast<const int *>(file.p + off);
-            auto weights = reinterpret_cast<const float *>(ids + len);
-            auto tap = weights + n;
-            for (int i = 0; i < len; ++i)
-                require(unsigned(ids[i]) < h.vocab, "target token range");
-            for (int i = 0; i < n; ++i)
-                require(isfinite(weights[i]) && weights[i] >= 0, "invalid CE weight");
-            docs.push_back({n, prompt, ids, weights, tap, tap + h.version * n * h.hidden, int(h.hidden)});
-            off += bytes;
-        }
-        require(!docs.empty(), "empty sequence cache");
-    }
-};
+#include "epca_split.cuh"
 
 __global__ void center(float *x, const float *mean, size_t size, int width) {
     EACH(i, size) x[i] -= mean[i % width];
@@ -352,6 +368,7 @@ void fit_context(const Corpus &data, Basis &b) {
 }
 
 struct Param {
+    Param() = default;
     M x, g, m, v;
     Param(M a) : x(a), g(a.r, a.c), m(a.r, a.c), v(a.r, a.c) {
         m.zero();
@@ -372,9 +389,9 @@ struct Target {
     float gold, weight, base_nll, correct, u, keep, start, margin;
 };
 struct Score {
-    float nll, top, margin, rival;
+    float nll, top, margin, rival, first, second;
 };
-static_assert(sizeof(Target) == 32 && sizeof(Score) == 16);
+static_assert(sizeof(Target) == 32 && sizeof(Score) == 24);
 struct Best {
     float z;
     int id;
@@ -439,10 +456,10 @@ __global__ void base_scores(const float *z, int vocab, const Target *y, Score *o
     int g = int(y[t].gold);
     if (!threadIdx.x)
         out[t] = {p.first.z - z[g] + logf(sum), float(p.first.id), p.first.z - p.second.z,
-                  float(p.first.id == g ? p.second.id : p.first.id)};
+                  float(p.first.id == g ? p.second.id : p.first.id), p.first.z, p.second.z};
 }
 vector<Score> scores(M z, M labels) {
-    M out(z.r, 4);
+    M out(z.r, 6);
     base_scores<<<z.r, 256>>>(z.p, z.c, (Target *)labels.p, (Score *)out.p);
     return download<Score>(out);
 }
@@ -499,6 +516,9 @@ struct Batch {
     Inputs real, shuf;
     Device<Byte> local_live;
     vector<Target> y;
+    vector<Score> base;
+    const Doc *doc = nullptr;
+    vector<rt::Recall> phases;
 };
 
 // Project raw rows only once across epochs. Retain reduced features up to a
@@ -507,11 +527,14 @@ struct Features {
     vector<float> v[2], k[2], ctx, ov[2][Orders], ok[2][Orders];
     vector<Byte> local_live;
     vector<Target> labels;
+    vector<Score> base;
+    int key_width = K;
     vector<rt::Recall> plan;
     bool multi = false;
     void init(const Doc &d, const Basis &basis, const Tables &t, const Projector &projector, M head,
               int special, const EpcaManifest &meta) {
         multi = meta.version >= 31;
+        key_width = projector.key_size;
         M x;
         if (!multi) {
             x = M(d.n, d.width);
@@ -519,15 +542,15 @@ struct Features {
             center<<<blocks(x.size()), 256>>>(x.p, basis.mean.p, x.size(), d.width);
             ctx = mm(x, basis.C, false, true).cpu();
         }
-        auto rows = t.select(d.tokens, 0, d.n, meta.version == 32 || (multi && meta.rho_cap) ? 0 : d.prompt);
-        if (meta.version == 32)
+        auto rows = t.select(d.tokens, 0, d.n, meta.version >= 32 || (multi && meta.rho_cap) ? 0 : d.prompt);
+        if (meta.version >= 32)
             local_live = rows.live;
         plan = make_plan(d, t, rows, meta);
         for (int c = 0; c < 2; ++c) {
             auto p = projector.apply(t, rows, c != 0);
             v[c] = p.values.cpu();
             k[c] = p.keys.cpu();
-            if (meta.tensor_count == EPCA_TENSORS_PRL_ORDER)
+            if (meta.tensor_count == EPCA_TENSORS_PRL_ORDER + (meta.version == 33 ? EPCA_GATE_TENSORS : 0))
                 for (int j = 0; j < Orders; ++j) {
                     auto part = projector.apply(t, rows, c != 0, j);
                     ov[c][j] = part.values.cpu();
@@ -545,6 +568,7 @@ struct Features {
         for (int i = 0; i < d.n; i += 256) {
             int n = min(256, d.n - i);
             auto b = scores(mm(x.view(n, d.width, i * d.width), head, false, true), y.view(n, 8, i * 8));
+            base.insert(base.end(), b.begin(), b.end());
             for (int j = 0; j < n; ++j) {
                 auto &l = labels[i + j];
                 auto s = b[j];
@@ -562,6 +586,8 @@ struct Features {
     Batch batch(const Doc &d, int special) const {
         Batch b;
         b.n = d.n;
+        b.doc = &d;
+        b.phases = plan;
         b.special = special;
         b.x = d.final_state();
         if (multi) {
@@ -577,10 +603,11 @@ struct Features {
                 b.plan = Device<rt::Recall>(plan);
         } else
             b.ctx = M(d.n, K, ctx);
+        b.base = base;
         b.y = labels;
         b.labels = upload(labels);
-        b.real = {M(d.n, J, v[0]), M(d.n, K, k[0])};
-        b.shuf = {M(d.n, J, v[1]), M(d.n, K, k[1])};
+        b.real = {M(d.n, J, v[0]), M(d.n, key_width, k[0])};
+        b.shuf = {M(d.n, J, v[1]), M(d.n, key_width, k[1])};
         if (!local_live.empty())
             b.local_live = Device<Byte>(local_live);
         if (!ov[0][0].empty())
@@ -588,7 +615,7 @@ struct Features {
                 auto &e = c ? b.shuf : b.real;
                 for (int j = 0; j < Orders; ++j) {
                     e.values[j] = M(d.n, J, ov[c][j]);
-                    e.keys[j] = M(d.n, K, ok[c][j]);
+                    e.keys[j] = M(d.n, key_width, ok[c][j]);
                 }
             }
         return b;
@@ -631,6 +658,7 @@ __global__ void silu(float *x, float *y, size_t n, bool back) {
 }
 struct Attn {
     float *q, *k, *v, *gate, *gb, *bias, *sink, *sb, *mix, *logz, *ps;
+    const int2 *spans = nullptr;
 };
 struct Adj {
     float *q, *k, *v, *gate, *gb, *bias, *sink, *sb, *mix;
@@ -662,16 +690,19 @@ __global__ void attention(Attn f, Adj d, const Target *y, int n, bool local, flo
         avg = dot + p * dsink;
     }
     int end = !local && a < Nonlocal ? t - 2 : t;
-    if (recall) {
+    if (f.spans) {
+        start = f.spans[t].x;
+        end = start + f.spans[t].y - 1;
+    } else if (recall) {
         start = 0;
         end = recall[t].count - 1;
     } else if (prompt)
         end = min(end, prompt - 1);
     for (int slot = start; slot <= end; ++slot) {
         int b = recall ? recall[t].rows[slot] : slot;
-        if (!recall && !y[b].keep)
+        if (!f.spans && !recall && !y[b].keep)
             continue;
-        int m = b * J + j, dist = a * 8 + bucket(recall ? slot : (prompt ? prompt - 1 - b : t - b));
+        int m = b * J + j, dist = a * 8 + (f.spans ? 0 : bucket(recall ? slot : (prompt ? prompt - 1 - b : t - b)));
         float k0 = f.k[m], k1 = f.k[m + 32], v0 = f.v[m], v1 = f.v[m + 32];
         float z = warp_sum(q0 * k0 + q1 * k1) * .125f + f.bias[dist];
         if constexpr (back) {
@@ -747,7 +778,7 @@ struct LocalParams {
 
 __global__ void completion_grad(const float *dm, const float *q, const float *k, const float *v,
                                 const float *gate, const float *lambda, float scale, float *dq,
-                                float *dk, float *dv, float *db, float *dl) {
+                                float *dk, float *dv, float *db, float *dl, const float *extra = nullptr) {
     int h = blockIdx.x, i = h * B + threadIdx.x;
     float g = gate[h], weight = sigmoid(*lambda);
     float dot = warp_sum(dm[i] * v[i]);
@@ -757,7 +788,7 @@ __global__ void completion_grad(const float *dm, const float *q, const float *k,
     __syncthreads();
     dot = halves[0] + halves[1];
     float gain = scale * weight * g;
-    float ds = dot * gain * (1 - g);
+    float ds = (dot * gain + (extra ? extra[h] * g : 0.f)) * (1 - g);
     dq[i] += ds * .125f * k[i];
     dk[i] = ds * .125f * q[i];
     dv[i] = dm[i] * gain;
@@ -766,14 +797,33 @@ __global__ void completion_grad(const float *dm, const float *q, const float *k,
         atomicAdd(dl, dot * gain * (1 - weight));
     }
 }
+// Split the relevance adjoint between local head scores and episode energy.
+__global__ void relevance_grad(float *dm, const float *episode, const float *local, const float *gates,
+                               const float *lambda, float scale, float *dg, float *de) {
+    int r = blockIdx.x, h = r * A + threadIdx.x / 32, i = r * J + threadIdx.x, j = i + 256;
+    float avg = sum256(threadIdx.x % 32 ? 0.f : gates[h]) / A;
+    float energy = sum256(episode[i] * episode[i] + episode[j] * episode[j]) / J;
+    float inv = 1.f / (energy + .04f), rel = avg + (1 - avg) * energy * inv;
+    float gain = scale * sigmoid(*lambda);
+    float dr = sum256(dm[i] * (episode[i] + gain * gates[i / B] * local[i]) +
+                      dm[j] * (episode[j] + gain * gates[j / B] * local[j]));
+    if (!(threadIdx.x % 32))
+        dg[h] = dr * .04f * inv / A;
+    float d = dr * (1 - avg) * .04f * inv * inv * (2.f / J);
+    de[i] = d * episode[i];
+    de[j] = d * episode[j];
+    dm[i] *= rel;
+    dm[j] *= rel;
+}
 struct Cache {
+    M coherence, episode;
     M lk, lv, lkn, lvn, lg, local_key, local_val;
     M q, k, qn, kn, v, pre, act, gate, mix, logz, ps, delta;
     M qr, qrn, gr, rho, mr, lr, pr, combined;
 };
 struct Model {
     int H;
-    bool local, multi;
+    bool local, multi, selective = false;
     float margin_weight = 0, margin_target = 0;
     unique_ptr<Param> uk1, uk2, bk;
     unique_ptr<ReasonParams> R;
@@ -790,8 +840,12 @@ struct Model {
         {"dist_bias", &bias}, {"sink_key", &sink}, {"sink_bias", &sb}, {"W_V1", &V1},    {"W_V2", &V2},
         {"W_g", &Wg},         {"b_g", &bg},        {"W_out", &Wo}};
     Model(bool local_, M P, bool v31 = false, bool reason = false, bool v32 = false,
-          bool order_gate = false)
+          bool order_gate = false, int dv = K)
         : H(P.r), local(local_), multi(v31), Wo(M(H, J)) {
+        if (dv != K) {
+            V1 = Param(normal(dv, J, 1.f / sqrtf(J)));
+            V2 = Param(constant(J, dv, 0));
+        }
         if (multi) {
             auto semantic = [&]() { return normal(J, H, 1.f / sqrtf(3.f * H)); };
             UK = Param(semantic());
@@ -854,7 +908,7 @@ struct Model {
         rms<<<n * A, B>>>(f.q.p, gQ.x.p, f.qn.p, nullptr, nullptr);
         rms<<<n * A, B>>>(f.k.p, gK.x.p, f.kn.p, nullptr, nullptr);
         f.pre = mm(e.val, V1.x, false, true);
-        f.act = M(n, K);
+        f.act = M(n, V1.x.r);
         silu<<<blocks(f.act.size()), 256>>>(f.pre.p, f.act.p, f.act.size(), false);
         f.v = M(n, J);
         BL(cublasScopy_64(blas, f.v.size(), e.val.p, 1, f.v.p, 1));
@@ -890,9 +944,14 @@ struct Model {
             f.lg = M(n, A);
             rms<<<n * A, B>>>(f.lk.p, L->gk.x.p, f.lkn.p, nullptr, nullptr);
             rms<<<n * A, B>>>(f.lv.p, L->gv.x.p, f.lvn.p, nullptr, nullptr);
+            if (selective) {
+                f.coherence = M(n, 12);
+                f.episode = f.combined;
+            }
             M combined(n, J);
             rt::complete<<<n, 256>>>(combined.p, f.combined.p, f.qn.p, f.lkn.p, f.lvn.p, b.local_live.p,
-                                      L->bias.x.p, L->lambda.x.p, local_scale, nullptr, f.lg.p);
+                                      L->bias.x.p, L->lambda.x.p, local_scale, nullptr, f.lg.p,
+                                      {selective ? f.mix.p : nullptr, b.plan.p, f.coherence.p});
             f.combined = combined;
         }
         f.delta = mm(f.combined, Wo.x, false, true);
@@ -909,14 +968,23 @@ struct Model {
         M dMix = mm(dh, Wo.x), dq(n, J), dk(n, J), dv(n, J), dg(n, A);
         dk.zero();
         dv.zero();
-        Adj d = {dq.p, dk.p, dv.p, dg.p, bg.g.p, bias.g.p, sink.g.p, sb.g.p, dMix.p};
+        M extra, episode_grad = dMix;
+        if (selective) {
+            extra = M(n, A);
+            episode_grad = M(n, J);
+            relevance_grad<<<n, 256>>>(dMix.p, f.episode.p, f.lvn.p, f.lg.p, L->lambda.x.p,
+                                       local_scale, extra.p, episode_grad.p);
+            float one = 1;
+            BL(cublasSaxpy_64(blas, dMix.size(), &one, dMix.p, 1, episode_grad.p, 1));
+        }
+        Adj d = {dq.p, dk.p, dv.p, dg.p, bg.g.p, bias.g.p, sink.g.p, sb.g.p, episode_grad.p};
         attention<true><<<n, 256>>>(fields(f), d, (Target *)b.labels.p, n, local,
                                     shuffled ? 1.f / (n * A) : 0.f, b.prompt);
         grad(Wg, dg, b.x);
         if (f.lg.p) {
             M dlk(n, J), dlv(n, J);
             completion_grad<<<n * A, B>>>(dMix.p, f.qn.p, f.lkn.p, f.lvn.p, f.lg.p, L->lambda.x.p,
-                                           local_scale, dq.p, dlk.p, dlv.p, L->bias.g.p, L->lambda.g.p);
+                                           local_scale, dq.p, dlk.p, dlv.p, L->bias.g.p, L->lambda.g.p, extra.p);
             rms<<<n * A, B>>>(f.lk.p, L->gk.x.p, dlk.p, dlk.p, L->gk.g.p);
             rms<<<n * A, B>>>(f.lv.p, L->gv.x.p, dlv.p, dlv.p, L->gv.g.p);
             grad(WK, dlk, f.local_key);
@@ -930,7 +998,7 @@ struct Model {
         grad(WQ, dq, b.x);
         if (f.mr.p) {
             M dr(n, J), du(n, A);
-            trust<true><<<n * A, B>>>(dMix.p, nullptr, f.mr.p, f.rho.p, R->brho.x.p, b.plan.p, dr.p, du.p,
+            trust<true><<<n * A, B>>>(episode_grad.p, nullptr, f.mr.p, f.rho.p, R->brho.x.p, b.plan.p, dr.p, du.p,
                                       R->brho.g.p);
             grad(R->rho, du, b.x);
             Adj r{dq.p, dk.p, dv.p, dg.p, R->bg.g.p, R->bias.g.p, R->sink.g.p, R->sb.g.p, dr.p};
@@ -975,7 +1043,8 @@ rt::Weights export_weights(Model &m, Basis &basis) {
     rt::Weights w;
     for (int s = 0; s < 2; ++s) {
         w.f[s] = basis.F[s];
-        w.wk[s] = mm(columns(m.WK.x, s * K / 2, K / 2), basis.G[s]);
+        int width = m.WK.x.c / 2;
+        w.wk[s] = mm(columns(m.WK.x, s * width, width), basis.G[s]);
     }
     if (m.multi) {
         w.multi = true;
@@ -1107,11 +1176,19 @@ __global__ void loss_grad(const float *base, float *z, const Target *labels, int
     }
 }
 
-void gradients(Model &m, Batch &b, M head, float kl_shuf, float kl_retain) {
+__global__ void soft_fact_scale(float *rows, const float2 *prob, int H) {
+    for (int j = threadIdx.x; j < H; j += blockDim.x)
+        rows[blockIdx.x * H + j] *= prob[blockIdx.x].y;
+}
+void gradients(Model &m, Batch &b, M head, float kl_shuf, float kl_retain, M real_gate = {}, M shuf_gate = {}) {
     m.zero();
     int H = head.c;
     M dh(b.n, H), ds(b.n, H);
     Cache f = m.forward(b, b.real), s = m.forward(b, b.shuf);
+    if (real_gate.p) {
+        soft_fact_scale<<<b.n, 256>>>(f.delta.p, (float2 *)real_gate.p, H);
+        soft_fact_scale<<<b.n, 256>>>(s.delta.p, (float2 *)shuf_gate.p, H);
+    }
     null_grad<<<b.n, 256>>>(ds.p, b.x.p, s.delta.p, (Target *)b.labels.p, b.n, H);
     for (int first = 0; first < b.n; first += 256) {
         int n = min(256, b.n - first);
@@ -1130,6 +1207,10 @@ void gradients(Model &m, Batch &b, M head, float kl_shuf, float kl_retain) {
                                   shuf.p, contrast.p, m.error_importance);
             mm(z, head, false, false, 1, (control ? ds : dh).view(n, H, first * H), float(control));
         }
+    }
+    if (real_gate.p) {
+        soft_fact_scale<<<b.n, 256>>>(dh.p, (float2 *)real_gate.p, H);
+        soft_fact_scale<<<b.n, 256>>>(ds.p, (float2 *)shuf_gate.p, H);
     }
     m.backward(b, b.real, f, dh, false);
     m.backward(b, b.shuf, s, ds, true);
@@ -1188,7 +1269,7 @@ double objective(Model &m, Batch &b, M head, float kl_shuf, float kl_retain) {
     }
     return loss / b.n;
 }
-void check_grad(bool multi = false, bool v32 = false) {
+void check_grad(bool multi = false, bool v32 = false, bool selective = false) {
     rng.seed(901);
     constexpr int n = 12, H = 768;
     Batch b;
@@ -1207,7 +1288,8 @@ void check_grad(bool multi = false, bool v32 = false) {
     for (bool local : {false, true}) {
         if (multi && local)
             break;
-        Model m(local, P, multi, multi, v32, v32);
+        Model m(local, P, multi, multi, v32, v32, selective ? J : K);
+        m.selective = selective;
         if (v32) {
             m.error_importance = 2.5f;
             vector<Byte> live(n, 1);
@@ -1236,7 +1318,7 @@ void check_grad(bool multi = false, bool v32 = false) {
             m.margin_target = 1;
             m.R->sink.x = normal(A, B, .4f);
         }
-        m.V2.x = normal(J, K, .05f);
+        m.V2.x = normal(J, m.V1.x.r, .05f);
         m.sink.x = normal(A, B, .4f);
         m.Wg.x = normal(A, H, .01f);
         constexpr float kl_shuf = 1.5f, kl_retain = 2.5f;
@@ -1252,7 +1334,9 @@ void check_grad(bool multi = false, bool v32 = false) {
             vector<float> tmp(x.size()), dir(x.size());
             double analytic = 0;
             for (size_t j = 0; j < x.size(); j++) {
-                dir[j] = float(g[j] / sqrt(ss) + (rng() & 1 ? 1. : -1.) / sqrt(double(x.size())));
+                dir[j] = x.size() == 1
+                    ? 1.f
+                    : float(g[j] / sqrt(ss) + (rng() & 1 ? 1. : -1.) / sqrt(double(x.size())));
                 analytic += double(g[j]) * dir[j];
             }
             auto eval = [&](double h) {
@@ -1274,21 +1358,381 @@ void check_grad(bool multi = false, bool v32 = false) {
     cout << "PASS max rel_err=" << worst << endl;
 }
 
-rt::Weights train(const Options &o, const Corpus &data, const Tables &t, const Frozen &target) {
-    Frozen donor(o.donor / "lm_head.bin");
-    auto pi = ridge(o.bridge / "anchors.bin", target, donor);
-    Basis basis(o.donor, pi, t.site_dim());
-    pi = {};
-    bool multi = data.h.version == 3;
-    if (!multi)
-        fit_context(data, basis);
-    auto meta = manifest(data.h, t.site_dim(), o.shards, o.cap, o.arch == "v32", o.order_gate);
-    meta.think_open = o.think_open;
-    meta.think_close = o.think_close;
+struct GateTarget {
+    bool positive;
+    double weight;
+};
+struct GateLabel {
+    GateTarget demand, product;
+};
+
+// EPCASEQ3 uses positive CE weights for factual targets and zero for
+// retention. Keep paired real/shuffled labels out of the reader inputs.
+struct GateRows {
+    vector<DemandInput> inputs;
+    vector<GateLabel> labels;
+    void measure(const Doc &doc, Batch &b, Model &model, M head, bool utility) {
+        Cache f;
+        auto y = b.y;
+        if (utility) {
+            f = model.forward(b, b.real);
+            for (int i = 0; i < b.n; ++i) {
+                auto s = b.base[i];
+                y[i].u = rt::margin_gate(s.margin, int(s.top), b.special, {.5f / Folded, 3.75f});
+            }
+            b.labels = upload(y);
+        }
+        for (int first = 0; first < b.n; first += 256) {
+            int n = min(256, b.n - first);
+            vector<Score> adapted;
+            if (utility)
+                adapted = scores(logits(b, f, head, first, n), b.labels.view(n, 8, first * 8));
+            for (int j = 0; j < n; ++j) {
+                int i = first + j;
+                auto s = b.base[i];
+                inputs.push_back({s.margin, s.first, s.second});
+                bool positive = y[i].weight > 0;
+                bool start = positive && (!i || !y[i-1].weight);
+                double importance = start ? 2. : doc.cot && positive ? 1.5 : 1.;
+                GateTarget meta{positive, positive ? importance : 1.5};
+                GateLabel label{meta, meta};
+                if (doc.cot && i + 1 < doc.prompt)
+                    label = {};
+                else if (utility && positive) {
+                    auto a = adapted[j];
+                    require(isfinite(a.nll), "nonfinite utility");
+                    float u = float(a.top == y[i].gold) - y[i].correct +
+                              .1f * clamp(s.nll - a.nll, -5.f, 5.f);
+                    double magnitude = abs(u);
+                    label = {{true, .25 * importance * max(magnitude, .25)},
+                             {u > 0, magnitude > 1e-7 ? importance * magnitude : 0.}};
+                }
+                labels.push_back(label);
+            }
+        }
+    }
+};
+struct GateStats {
+    double mean[3]{}, inv[3]{};
+    void fit(vector<GateRows> &docs, bool utility) {
+        double mass[2]{}, sq[3]{}, product_mass = 0;
+        size_t n = 0, products = 0;
+        for (auto &doc : docs)
+            for (size_t j = 0; j < doc.labels.size(); ++j) {
+                auto y = doc.labels[j];
+                if (!y.demand.weight)
+                    continue;
+                mass[y.demand.positive] += y.demand.weight;
+                if (utility && y.demand.positive && y.product.weight) {
+                    product_mass += y.product.weight;
+                    ++products;
+                }
+                auto s = doc.inputs[j];
+                double v[] = {s.margin, s.first, s.second};
+                for (int i = 0; i < 3; ++i) {
+                    mean[i] += v[i];
+                    sq[i] += v[i] * v[i];
+                }
+                ++n;
+            }
+        require(n && (utility || (mass[0] && mass[1])), "metadata gate needs both classes on Fit");
+        for (int i = 0; i < 3; ++i) {
+            mean[i] /= n;
+            inv[i] = 1 / sqrt(max(1e-8, sq[i] / n - mean[i] * mean[i]));
+        }
+        for (auto &doc : docs) {
+            for (auto &s : doc.inputs)
+                s = {float((s.margin - mean[0]) * inv[0]), float((s.first - mean[1]) * inv[1]),
+                     float((s.second - mean[2]) * inv[2])};
+            for (auto &y : doc.labels)
+                if (!utility) {
+                    y.demand.weight *= .5 * n / mass[y.demand.positive];
+                    y.product = y.demand;
+                } else if (products && y.demand.positive)
+                    y.product.weight *= products / product_mass;
+        }
+    }
+};
+
+struct GateLayout {
+    int H, BH, WD, WC, BD, BC, NG;
+    explicit GateLayout(int h) : H(h), BH(16*h), WD(BH+16), WC(WD+19), BD(WC+12), BC(BD+1), NG(BC+1) {}
+    FactParams fact_params(const float *x) const {
+        return {x + BD, x, x + BH, x + WD, x + WC, x + BC};
+    }
+    double gate_loss(const double *x, const double *pre, DemandInput in, const float *real, const float *shuf,
+                     GateLabel y, double *grad = nullptr, float *dp = nullptr) const;
+};
+__global__ void fact_predict(FactParams p, const float *pre, const DemandInput *in, const float *coh,
+                             float2 *result, int n) {
+    EACH(i, n) {
+        float d = sigmoid(demand_logit(p, pre + 16 * i, in[i]));
+        result[i] = {d, d * sigmoid(coherence_logit(p, coh + 12 * i))};
+    }
+}
+double softplus(double x) {
+    return max(0., x) + log1p(exp(-abs(x)));
+}
+// For a negative product label, 1-d*c = (1+exp(a)+exp(b))/Z.
+// Evaluate its log and the two logit adjoints without subtracting from 1.
+double GateLayout::gate_loss(const double *x, const double *pre, DemandInput in, const float *real, const float *shuf,
+                 GateLabel y, double *grad, float *dp) const {
+    double u[19], a = x[BD], b = x[BC], s = x[BC];
+    for (int i = 0; i < 16; ++i) {
+        double z = pre[i] + x[BH + i];
+        u[i] = z * exp(-softplus(-z));
+    }
+    u[16] = in.margin;
+    u[17] = in.first;
+    u[18] = in.second;
+    for (int i = 0; i < 19; ++i)
+        a += x[WD + i] * u[i];
+    for (int i = 0; i < 12; ++i) {
+        b += x[WC + i] * real[i];
+        s += x[WC + i] * shuf[i];
+    }
+    double d = exp(-softplus(-a)), da = y.demand.weight * (d - y.demand.positive), db = 0, ds = 0;
+    double loss = y.demand.weight * softplus(y.demand.positive ? -a : a);
+    auto product = [&](double z, bool pos, double w, double &dz) {
+        double c = exp(-softplus(-z));
+        if (pos) {
+            da += w * (d - 1);
+            dz += w * (c - 1);
+            return w * (softplus(-a) + softplus(-z));
+        }
+        double m = max(0., max(a, z));
+        double logden = m + log(exp(-m) + exp(a - m) + exp(z - m));
+        da += w * d * c * exp(softplus(z) - logden);
+        dz += w * d * c * exp(softplus(a) - logden);
+        return w * (softplus(a) + softplus(z) - logden);
+    };
+    loss += product(b, y.product.positive, y.product.weight, db);
+    loss += product(s, false, .25, ds);
+    double cs = exp(-softplus(-s)), p2 = d * d * cs * cs;
+    loss += .5 * p2;
+    da += p2 * (1 - d);
+    ds += p2 * (1 - cs);
+    if (grad) {
+        grad[BD] += da;
+        grad[BC] += db + ds;
+        for (int i = 0; i < 19; ++i)
+            grad[WD + i] += da * u[i];
+        for (int i = 0; i < 12; ++i)
+            grad[WC + i] += db * real[i] + ds * shuf[i];
+        for (int i = 0; i < 16; ++i) {
+            double z = pre[i] + x[BH + i], f = exp(-softplus(-z));
+            double g = da * x[WD + i] * f * (1 + z * (1 - f));
+            dp[i] = float(g);
+            grad[BH + i] += g;
+        }
+    }
+    return loss;
+}
+__global__ void gate_update(float *x, const float *g, float *m, float *v, float lr, float b1, float b2, int NG) {
+    EACH(i, NG) {
+        float d = g[i] + 2e-4f * x[i];
+        m[i] = .9f * m[i] + .1f * d;
+        v[i] = .999f * v[i] + .001f * d * d;
+        x[i] -= lr * (m[i] / b1) / (sqrtf(v[i] / b2) + 1e-8f);
+    }
+}
+struct FactGate : GateLayout {
+    Param param;
+    GateStats stats;
+    int step = 0;
+    explicit FactGate(int h) : GateLayout(h), param(normal(1, NG, 1.f / sqrtf(H))) {
+        M x = param.x;
+        x.view(1, NG - BH, BH).zero();
+        M heads = normal(1, 31, .12f);
+        BL(cublasScopy(blas, 31, heads.p, 1, x.p + WD, 1));
+    }
+    M predict(Batch &b, const GateRows &rows, M coherence) const {
+        M in = upload(rows.inputs), pre(b.n, 16), out(b.n, 2);
+        demand_hidden<<<b.n, 256>>>(b.x.p, param.x.p, pre.p, H);
+        fact_predict<<<blocks(b.n), 256>>>(fact_params(param.x.p), pre.p, (DemandInput *)in.p, coherence.p,
+                                           (float2 *)out.p, b.n);
+        return out;
+    }
+    void backward(M h, const vector<DemandInput> &in, const vector<GateLabel> &labels, M real, M shuf) {
+        int n = h.r;
+        M pre(n, 16), normalized(n, H);
+        demand_hidden<<<n, 256>>>(h.p, param.x.p, pre.p, H, normalized.p);
+        auto a = pre.cpu(), r = real.cpu(), s = shuf.cpu(), head = param.x.view(1, NG - BH, BH).cpu();
+        vector<double> x(NG), grad(NG);
+        copy(head.begin(), head.end(), x.begin() + BH);
+        vector<float> dp(n * 16);
+        for (int i = 0; i < n; ++i) {
+            if (!labels[i].demand.weight && !labels[i].product.weight)
+                continue;
+            double z[16];
+            copy_n(a.data() + i * 16, 16, z);
+            double loss = gate_loss(x.data(), z, in[i], r.data() + 12 * i, s.data() + 12 * i, labels[i],
+                                    grad.data(), dp.data() + 16 * i);
+            require(isfinite(loss), "nonfinite gate loss");
+        }
+        mm(M(n, 16, dp), normalized, true, false, 1.f / n, param.g.view(16, H));
+        for (int j = BH; j < NG; ++j)
+            head[j - BH] = float(grad[j] / n);
+        CU(cudaMemcpy(param.g.p + BH, head.data(), head.size() * 4, cudaMemcpyHostToDevice));
+    }
+    void update(Batch &b, const GateRows &rows, M real, M shuf, float lr) {
+        backward(b.x, rows.inputs, rows.labels, real, shuf);
+        ++step;
+        gate_update<<<blocks(NG), 256>>>(param.x.p, param.g.p, param.m.p, param.v.p, lr,
+                                         1 - powf(.9f, float(step)), 1 - powf(.999f, float(step)), NG);
+    }
+    M folded() const {
+        auto x = param.x.cpu();
+        for (int i = 0; i < 3; ++i) {
+            x[WD + 16 + i] *= float(stats.inv[i]);
+            x[BD] -= float(stats.mean[i] * x[WD + 16 + i]);
+        }
+        return M(1, NG, x);
+    }
+    void export_to(rt::Weights &w, const Options &o) const {
+        auto x = folded();
+        w.selective = true;
+        w.threshold = o.threshold;
+        w.power = o.power;
+        w.bd = x.view(1, 1, BD);
+        w.demand = x.view(16, H);
+        w.bh = x.view(1, 16, BH);
+        w.wd = x.view(1, 19, WD);
+        w.wc = x.view(1, 12, WC);
+        w.bc = x.view(1, 1, BC);
+    }
+};
+
+void check_fact_grad() {
+    rng.seed(301);
+    constexpr int H = 3072, NG = 49201, BH = 16 * H;
+    FactGate gate(H);
+    require(gate.NG == NG, "gate layout");
+    constexpr int n = 3;
+    M h = normal(n, H, .6f), real = normal(n, 12, .5f), shuf = normal(n, 12, .7f);
+    vector<DemandInput> in{{1, 2, 3}, {-.1f, .5f, .3f}, {.7f, .3f, -1}};
+    vector<GateLabel> labels{{{true, .4}, {false, 2}}, {{true, .25}, {true, 1.5}}, {{false, .1}, {false, 0}}};
+    gate.backward(h, in, labels, real, shuf);
+    auto x = gate.param.x.cpu(), g = gate.param.g.cpu(), a = h.cpu(), r = real.cpu(), s = shuf.cpu();
+    vector<double> w(x.begin(), x.end()), z(n * 16), normalized(a.begin(), a.end());
+    for (int i = 0; i < n; ++i) {
+        double ss = 0;
+        for (int j = 0; j < H; ++j)
+            ss += pow(normalized[i * H + j], 2);
+        for (int j = 0; j < H; ++j) {
+            double v = normalized[i * H + j] /= sqrt(ss / H + 1e-5);
+            for (int k = 0; k < 16; ++k)
+                z[i * 16 + k] += w[k * H + j] * v;
+        }
+    }
+    double worst = 0;
+    for (int j = 0; j < NG; ++j) {
+        auto eval = [&](double eps) {
+            w[j] = x[j] + eps;
+            double loss = 0;
+            for (int i = 0; i < n; ++i) {
+                double pre[16];
+                copy_n(z.data() + i * 16, 16, pre);
+                if (j < BH)
+                    pre[j / H] += eps * normalized[i * H + j % H];
+                loss += gate.gate_loss(w.data(), pre, in[i], r.data() + i * 12, s.data() + i * 12, labels[i]);
+            }
+            return loss / n + 1e-4 * w[j] * w[j];
+        };
+        double plus = eval(1e-5), minus = eval(-1e-5);
+        w[j] = x[j];
+        double err = abs((plus - minus) / 2e-5 - g[j] - 2e-4 * w[j]);
+        require(isfinite(err) && err < 2e-5, "gate derivative " + to_string(j));
+        worst = max(worst, err);
+    }
+    cout << "PASS selective gate " << NG << " scalar finite differences max abs=" << worst << endl;
+}
+
+// Keep both imported site projections intact. An identity map per site
+// lets the reader continue fitting without reconstructing an SVD basis.
+void import_reader(Model &model, rt::Weights &w) {
+    vector<float> identity(J * 2 * J);
+    for (int j = 0; j < J; ++j)
+        identity[j * 2 * J + j] = identity[j * 2 * J + J + j] = 1;
+    model.WK = Param(M(J, 2 * J, identity));
+    auto &r = *model.R;
+    auto &l = *model.L;
+    model.UK.x = w.uk;
+    model.uk1->x = w.uk1;
+    model.uk2->x = w.uk2;
+    model.bk->x = w.bk;
+    model.WQ.x = w.wq;
+    model.gQ.x = w.gq;
+    model.gK.x = w.gk;
+    model.bias.x = w.bias;
+    model.sink.x = w.sink;
+    model.sb.x = w.sb;
+    model.Wg.x = w.wg;
+    model.bg.x = w.bg;
+    model.Wo.x = w.out;
+    // Extra hidden units start with zero output contribution.
+    CU(cudaMemcpy(model.V1.x.p, w.v1.p, w.v1.size() * 4, cudaMemcpyDeviceToDevice));
+    place(model.V2.x, 0, w.v2);
+    r.q.x = w.qr;
+    r.gq.x = w.gqr;
+    r.g.x = w.gr;
+    r.bg.x = w.bgr;
+    r.bias.x = w.br;
+    r.sink.x = w.sr;
+    r.sb.x = w.sbr;
+    r.rho.x = w.rho;
+    r.brho.x = w.brho;
+    l.gk.x = w.gkl;
+    l.v.x = w.vl;
+    l.gv.x = w.gvl;
+    l.bias.x = w.bl;
+    l.lambda.x = w.lambda;
+    if (l.order)
+        l.order->x = w.order;
+}
+
+rt::Weights train(const Options &o, const Corpus &data, const Tables &t, const Frozen &target,
+                  EpcaManifest &meta) {
+    bool multi = data.h.version == 3, selective = o.arch == "v33";
+    bool importing = !o.import_v32.empty();
+    Basis basis;
+    rt::Weights imported;
+    if (importing) {
+        EpcaManifest prior{};
+        imported = load(o.import_v32, prior);
+        require(prior.version == 32 && prior.hidden == data.h.hidden && prior.vocab == data.h.vocab &&
+                    prior.site_dim == t.site_dim() && prior.special_base == data.h.special_base &&
+                    prior.target_base == data.h.target_base && prior.donor_base == data.h.donor_base &&
+                    prior.lut_tag == data.h.lut_tag && prior.table_tag == data.h.table_tag &&
+                    prior.tap_layer == data.h.tap_layer && prior.tap_1 == uint16_t(data.h.reserved) &&
+                    prior.tap_2 == data.h.reserved >> 16 &&
+                    (!o.explicit_order || o.order_gate == imported.order_gate), "incompatible v32 reader");
+        meta = prior;
+        memcpy(meta.magic, "EPCAW033", 8);
+        meta.version = 33;
+        meta.tensor_count += EPCA_GATE_TENSORS;
+        meta.shards = o.shards;
+        meta.value_hidden = o.dv;
+        basis.P = constant(data.h.hidden, J, 0);
+        for (int s = 0; s < 2; ++s) {
+            basis.F[s] = imported.f[s];
+            basis.G[s] = imported.wk[s];
+        }
+    } else {
+        Frozen donor(o.donor / "lm_head.bin");
+        auto pi = ridge(o.bridge / "anchors.bin", target, donor);
+        basis = Basis(o.donor, pi, t.site_dim());
+        if (!multi)
+            fit_context(data, basis);
+    }
     M head = target.load();
-    Projector projector(basis.F, basis.G, o.shards);
-    bool v32 = meta.version == 32;
-    Model model(false, basis.P, multi, v32 || o.cap > 0, v32, o.order_gate);
+    Projector projector(basis.F, basis.G, o.shards, importing);
+    bool v32 = meta.version >= 32;
+    bool order_gate = importing ? imported.order_gate : o.order_gate;
+    Model model(false, basis.P, multi, v32 || o.cap > 0, v32, order_gate, o.dv);
+    model.selective = selective;
+    if (importing)
+        import_reader(model, imported);
     if (v32)
         model.error_importance = o.error_importance;
     if (multi) {
@@ -1301,32 +1745,66 @@ rt::Weights train(const Options &o, const Corpus &data, const Tables &t, const F
     vector<Features> cache(order.size());
     size_t budget = 512ull << 20;
     int step = 0;
-    for (int epoch = 0; epoch < o.epochs; ++epoch) {
+    auto batch = [&](size_t id) {
+        const auto &doc = data.docs[id];
+        Features temporary;
+        size_t cost = doc.n * ((2 * (J + projector.key_size) * (order_gate ? 4 : 1) + K) *
+                                   sizeof(float) + sizeof(Target) + sizeof(Score) + sizeof(Byte) +
+                               (meta.rho_cap ? sizeof(rt::Recall) : 0));
+        auto &stored = cache[id];
+        auto &f = stored.labels.empty() && cost > budget ? temporary : stored;
+        if (f.labels.empty()) {
+            f.init(doc, basis, t, projector, head, data.h.special_base, meta);
+            if (&f == &stored)
+                budget -= cost;
+        }
+        return f.batch(doc, data.h.special_base);
+    };
+    for (int epoch = 0; !o.freeze && epoch < o.epochs; ++epoch) {
         shuffle(order.begin(), order.end(), order_rng);
         for (size_t id : order) {
-            const auto &doc = data.docs[id];
-            Features temporary;
-            size_t cost = doc.n * ((2 * J + 3 * K + (o.order_gate ? 6 * (J + K) : 0)) *
-                                       sizeof(float) + sizeof(Target) + sizeof(Byte) +
-                                   (o.cap ? sizeof(rt::Recall) : 0));
-            auto &stored = cache[id];
-            auto &f = stored.labels.empty() && cost > budget ? temporary : stored;
-            if (f.labels.empty()) {
-                f.init(doc, basis, t, projector, head, data.h.special_base, meta);
-                if (&f == &stored)
-                    budget -= cost;
-            }
-            Batch b = f.batch(doc, data.h.special_base);
+            Batch b = batch(id);
             gradients(model, b, head, o.kl_shuf, o.kl_retain);
             model.step(++step, o.lr);
         }
         cerr << "epoch " << epoch + 1 << "/" << o.epochs << " steps=" << step << '\n';
     }
-    return export_weights(model, basis);
+    if (!selective)
+        return export_weights(model, basis);
+    FactGate fact(model.H);
+    vector<GateRows> rows(order.size());
+    bool utility = o.supervision == "utility";
+    for (size_t id : order) {
+        Batch b = batch(id);
+        rows[id].measure(data.docs[id], b, model, head, utility);
+    }
+    fact.stats.fit(rows, utility);
+    for (int epoch = 0; epoch < o.gate_epochs + (o.joint ? 4 : 0); ++epoch) {
+        shuffle(order.begin(), order.end(), order_rng);
+        for (size_t id : order) {
+            Batch b = batch(id);
+            M real = model.forward(b, b.real).coherence;
+            M shuf = model.forward(b, b.shuf).coherence;
+            fact.update(b, rows[id], real, shuf, o.lr);
+            if (epoch >= o.gate_epochs) {
+                gradients(model, b, head, o.kl_shuf, o.kl_retain, fact.predict(b, rows[id], real),
+                          fact.predict(b, rows[id], shuf));
+                model.step(++step, .25f * o.lr);
+            }
+        }
+        cerr << "selective " << (epoch >= o.gate_epochs ? "joint" : "gate") << " epoch " << epoch + 1 << '\n';
+    }
+    auto w = o.freeze ? imported : export_weights(model, basis);
+    w.v1 = model.V1.x;
+    w.v2 = model.V2.x;
+    fact.export_to(w, o);
+    return w;
 }
 
 struct Choice {
     float tau, alpha;
+    int power = 0;
+    float theta = 0;
 };
 struct Prediction {
     float nll, top;
@@ -1339,12 +1817,14 @@ vector<Choice> choices() {
     return grid;
 }
 __global__ void sweep(const float *z, const float *dz, const Score *base, const Target *y,
-                      const Choice *grid, int vocab, int special, float width, Prediction *out) {
+                      const Choice *grid, int vocab, int special, float width, Prediction *out, const float *prob = nullptr) {
     int t = blockIdx.x, l = threadIdx.x, k = blockIdx.y;
     auto c = grid[k];
     Score b = base[t];
     auto &result = out[size_t(k) * gridDim.x + t];
     float g = rt::margin_gate(b.margin, int(b.top), special, {c.alpha, c.tau, width});
+    if (prob)
+        g *= fact_power(prob[t], 0, c.power);
     if (!g) {
         if (!l)
             result = {b.nll, b.top};
@@ -1400,10 +1880,11 @@ struct Metrics {
     double objective() const { return mass ? weighted / mass : mean(); }
 };
 
-void calibrate(const Options &o, const Corpus &data, const Tables &t, M head) {
-    EpcaManifest m{};
-    auto w = load(o.weights, m);
-    auto expected = manifest(data.h, t.site_dim(), o.shards, 0, w.ecphoric);
+void calibrate(const Options &o, const Corpus &data, const Tables &t, M head,
+               rt::Weights *reader = nullptr, EpcaManifest *settings = nullptr) {
+    EpcaManifest m = settings ? *settings : EpcaManifest{};
+    auto w = reader ? *reader : load(o.weights, m);
+    auto expected = manifest(data.h, t.site_dim(), o.shards, 0, w.ecphoric, w.order_gate, w.selective, m.value_hidden);
     require(m.lut_tag == expected.lut_tag && m.table_tag == expected.table_tag &&
                 m.hidden == expected.hidden && m.special_base == expected.special_base &&
                 m.vocab == expected.vocab && m.site_dim == expected.site_dim &&
@@ -1411,8 +1892,21 @@ void calibrate(const Options &o, const Corpus &data, const Tables &t, M head) {
                 m.version == expected.version && m.tap_layer == expected.tap_layer &&
                 (!w.multi || (m.tap_1 == expected.tap_1 && m.tap_2 == expected.tap_2)),
             "weights do not match calibration inputs");
-    auto grid = choices();
-    Device<Choice> device_grid(grid);
+    auto candidates = choices();
+    vector<float> thresholds{0};
+    if (w.selective) {
+        candidates.clear();
+        for (float tau : {2.25f, 2.40f, 2.75f, 3.25f, 3.50f, 3.75f})
+            for (int power : {0, 1, 2})
+                for (float alpha : {0.f, .15f, .30f, .45f, .50f, .60f, .75f, 1.f})
+                    candidates.push_back({tau, alpha / Folded, power});
+        thresholds = {0, .02f, .05f, .10f, .15f, .20f, .30f, .40f, .50f, .60f, .70f, .80f, .90f};
+    }
+    vector<Choice> grid;
+    for (auto c : candidates)
+        for (float theta : thresholds)
+            grid.push_back({c.tau, c.alpha, c.power, theta});
+    Device<Choice> device_grid(candidates);
     vector<Metrics> real(grid.size()), shuf(grid.size());
     Projector projector(w.f, w.wk, o.shards);
     unique_ptr<Projector> ordered;
@@ -1432,7 +1926,18 @@ void calibrate(const Options &o, const Corpus &data, const Tables &t, M head) {
         Device<Byte> live(rows.live);
         M x = d.final_state(), tap(d.n, d.width * data.h.version);
         CU(cudaMemcpy(tap.p, d.tap, tap.count * 4, cudaMemcpyHostToDevice));
-        M inputs[2];
+        M inputs[2], probability[2], demand;
+        if (w.selective) {
+            demand = M(d.n, 1);
+            M pre(d.n, 16);
+            demand_hidden<<<d.n, 256>>>(x.p, w.demand.p, pre.p, x.c);
+            for (int first = 0; first < d.n; first += 256) {
+                int n = min(d.n - first, 256);
+                M z = mm(x.view(n, x.c, first * x.c), head, false, true);
+                rt::open(z, o.shards, m.special_base, {}, M(n, 1), nullptr,
+                         {w.fact(), pre.p + first * 16, demand.p + first, 0});
+            }
+        }
         vector<Target> labels(d.n);
         for (int j = 0; j < d.n; ++j) {
             labels[j].gold = float(d.tokens[j + 1]);
@@ -1445,26 +1950,36 @@ void calibrate(const Options &o, const Corpus &data, const Tables &t, M head) {
             bank.stage(d.n, tap, projector.apply(t, rows, c != 0), live.p,
                        ordered ? ordered->apply(t, rows, c != 0) : rt::Projection{});
             bank.set_plan(plan);
-            inputs[c] = bank.projection_input(x, M(d.n, 1, scales));
+            if (w.selective)
+                probability[c] = M(d.n, 1).zero();
+            inputs[c] = bank.projection_input(x, M(d.n, 1, scales), nullptr, demand, probability[c]);
             bank.commit(d.n);
         }
         for (int first = 0; first < d.n; first += 256) {
             int n = min(256, d.n - first), H = head.c;
-            M z = mm(x.view(n, H, first * H), head, false, true), base(n, 4);
+            M z = mm(x.view(n, H, first * H), head, false, true), base(n, 6);
             auto target = (Target *)y.p + first;
             base_scores<<<n, 256>>>(z.p, head.r, target, (Score *)base.p);
             auto baseline = download<Score>(base);
             for (int c = 0; c < 2; ++c) {
                 M dz = bank.project_logits(inputs[c], head, first, n);
-                M results(int(grid.size()) * n, 2);
-                sweep<<<dim3(n, unsigned(grid.size())), 256>>>(z.p, dz.p, (Score *)base.p, target,
+                M results(int(candidates.size()) * n, 2);
+                sweep<<<dim3(n, unsigned(candidates.size())), 256>>>(z.p, dz.p, (Score *)base.p, target,
                                                                device_grid.p, head.r, m.special_base,
-                                                               m.delta_margin, (Prediction *)results.p);
+                                                               m.delta_margin, (Prediction *)results.p,
+                                                               w.selective ? probability[c].p + first : nullptr);
+                vector<float> prob;
+                if (w.selective)
+                    prob = probability[c].view(n, 1, first).cpu();
                 auto p = download<Prediction>(results);
                 for (size_t k = 0; k < grid.size(); ++k)
                     for (int j = 0; j < n; ++j) {
                         Target label = labels[first + j];
-                        (c ? shuf : real)[k].add(p[k * n + j], label, baseline[j].top == label.gold);
+                        auto ref = baseline[j];
+                        auto pred = w.selective && prob[j] < grid[k].theta
+                                        ? Prediction{ref.nll, ref.top}
+                                        : p[k / thresholds.size() * n + j];
+                        (c ? shuf : real)[k].add(pred, label, ref.top == label.gold);
                     }
             }
         }
@@ -1472,7 +1987,16 @@ void calibrate(const Options &o, const Corpus &data, const Tables &t, M head) {
     const auto &b = real.front();
     size_t selected = 0;
     double best = 0;
-    ofstream report(o.report);
+    ofstream report;
+    if (reader) {
+        m.alpha = grid[selected].alpha;
+        m.tau_margin = grid[selected].tau;
+        reader->threshold = grid[selected].theta;
+        reader->power = grid[selected].power;
+        *settings = m;
+        return;
+    }
+    report.open(o.report);
     report.exceptions(ios::failbit | ios::badbit);
     report << setprecision(10) << "{\"tokens\":" << b.n << ",\"base_hits\":" << b.hits
            << ",\"base_nll\":" << b.mean() << ",\"max_loss_rate\":" << o.max_loss_rate << ",\"grid\":[";
@@ -1482,12 +2006,16 @@ void calibrate(const Options &o, const Corpus &data, const Tables &t, M head) {
         double objective = b.objective() - r.objective() - max(0., b.objective() - s.objective()) +
                            (double(r.hits) - max(b.hits, s.hits)) / b.n;
         bool feasible = lost <= o.max_loss_rate && r.mean() <= b.mean() && s.mean() <= b.mean() + .002;
+        if (w.selective)
+            feasible &= r.hits >= b.hits && s.mean() <= b.mean() + .0015 && s.lost == 0;
         if (feasible && objective > best) {
             best = objective;
             selected = i;
         }
-        report << (i ? "," : "") << "{\"tau_margin\":" << grid[i].tau << ",\"alpha\":" << grid[i].alpha
-               << ",\"nll\":" << r.mean() << ",\"shuffled_nll\":" << s.mean() << ",\"hits\":" << r.hits
+        report << (i ? "," : "") << "{\"tau_margin\":" << grid[i].tau << ",\"alpha\":" << grid[i].alpha;
+        if (w.selective)
+            report << ",\"fact_gate_threshold\":" << grid[i].theta << ",\"fact_gate_power\":" << grid[i].power;
+        report << ",\"nll\":" << r.mean() << ",\"shuffled_nll\":" << s.mean() << ",\"hits\":" << r.hits
                << ",\"shuffled_hits\":" << s.hits << ",\"wins\":" << r.wins << ",\"losses\":" << r.lost
                << ",\"loss_rate\":" << lost << ",\"objective\":" << objective
                << ",\"feasible\":" << (feasible ? "true" : "false") << "}";
@@ -1495,7 +2023,13 @@ void calibrate(const Options &o, const Corpus &data, const Tables &t, M head) {
     m.alpha = grid[selected].alpha;
     m.tau_margin = grid[selected].tau;
     report << "],\"tau_margin\":" << m.tau_margin << ",\"alpha\":" << m.alpha
-           << ",\"delta_margin\":" << m.delta_margin << "}\n";
+           << ",\"delta_margin\":" << m.delta_margin;
+    if (w.selective) {
+        w.threshold = grid[selected].theta;
+        w.power = grid[selected].power;
+        report << ",\"fact_gate_threshold\":" << w.threshold << ",\"fact_gate_power\":" << w.power;
+    }
+    report << "}\n";
     report.close();
     if (!o.out.empty())
         save(o.out, m, w);
@@ -1519,7 +2053,7 @@ void check_sweep() {
     vector<Target> labels(n);
     for (int i = 0; i < n; ++i)
         labels[i].gold = float(i == 1 ? special : i);
-    M y = upload(labels), base(n, 4), result(n * int(grid.size()), 2);
+    M y = upload(labels), base(n, 6), result(n * int(grid.size()), 2);
     base_scores<<<n, 256>>>(x.p, V, (Target *)y.p, (Score *)base.p);
     auto b = download<Score>(base);
     require(b[0].top == 0 && b[0].rival == V - 1 && b[0].margin == 0, "top two tie");
@@ -1552,27 +2086,61 @@ void check_sweep() {
     cout << "PASS full-vocabulary calibration, ties and special tokens\n";
 }
 
+#include "epca_v40.cuh"
+
 void run(const Options &o) {
     Tables table(o.donor / "donor.egm", o.bridge / "target_to_donor_lut.bin");
     Corpus data(o.cache, table);
+    vector<unique_ptr<Corpus>> sources;
+    if (!o.prospective() && !o.supplements.empty()) {
+        require(o.weights.empty(), "Fit sources cannot be used for calibration");
+        FitIndex index{o.think_open, o.think_close};
+        for (const auto &doc : data.docs)
+            index.add(doc, table, data.h.special_base, true, false);
+        auto root = o.cache.parent_path();
+        for (auto split : {"val", "cal"}) {
+            auto file = root / split / "sequences.bin";
+            if (!fs::exists(file) && string(split) == "cal")
+                continue;
+            Corpus locked(file, table);
+            require(!memcmp(&locked.h, &data.h, sizeof(data.h)), "mismatched locked split");
+            for (const auto &doc : locked.docs)
+                index.add(doc, table, data.h.special_base, true, true);
+        }
+        for (const auto &[path, cot] : o.supplements) {
+            auto file = fs::is_directory(path) ? path / "sequences.bin" : path;
+            require(file.parent_path().filename() != "val" && file.parent_path().filename() != "cal",
+                    "held-out cache cannot be used for Fit");
+            auto &src = sources.emplace_back(make_unique<Corpus>(file, table));
+            require(!memcmp(&src->h, &data.h, sizeof(data.h)), "mismatched Fit cache");
+            for (auto doc : src->docs) {
+                doc.cot = cot;
+                require(!cot || (doc.prompt && doc.prompt <= doc.n), "CoT requires prompt and continuation");
+                index.add(doc, table, data.h.special_base, false, false);
+                data.docs.push_back(doc);
+            }
+        }
+    }
     bool multi = data.h.version == 3;
     auto taps = to_string(data.h.tap_layer) + "," + to_string(data.h.reserved & 65535) + "," +
                 to_string(data.h.reserved >> 16);
-    require((o.arch.empty() || o.arch == (multi ? "v31" : "v21") || (multi && o.arch == "v32")) &&
+    require((o.arch.empty() || o.arch == (multi ? "v31" : "v21") || (multi && (o.arch == "v32" || o.arch == "v33" || o.prospective()))) &&
                 (o.taps.empty() || (multi && taps == o.taps)) &&
                 (!o.cap || (multi && unsigned(o.think_open) < data.h.vocab &&
                             unsigned(o.think_close) < data.h.vocab && o.think_open != o.think_close)),
             "architecture, tap layers or reasoning IDs disagree with cache");
     Frozen target(o.head);
     require(target.h.rows == data.h.vocab && target.h.cols == data.h.hidden, "target head mismatch");
+    if (o.prospective()) return run_v40(o,data,table,target);
     if (!o.weights.empty())
         return calibrate(o, data, table, target.load());
-    auto w = train(o, data, table, target);
-    auto meta = manifest(data.h, table.site_dim(), o.shards, o.cap, o.arch == "v32", o.order_gate);
+    auto meta = manifest(data.h, table.site_dim(), o.shards, o.cap, o.arch == "v32", o.order_gate,
+                         o.arch == "v33", o.dv);
     if (multi) {
         meta.think_open = o.think_open;
         meta.think_close = o.think_close;
     }
+    auto w = train(o, data, table, target, meta);
     save(o.out, meta, w);
 }
 } // namespace epca::fit
@@ -1584,10 +2152,10 @@ int main(int argc, char **argv) try {
     Context device;
     BL(cusolverDnCreate(&solver));
     if (argc >= 2 && std::string(argv[1]) == "--grad-check") {
-        require(argc == 2 || (argc == 4 && std::string(argv[2]) == "--arch" &&
-                              (std::string(argv[3]) == "v32" || std::string(argv[3]) == "v31" ||
+        require(argc == 2 || (argc == 4 && (std::string(argv[2]) == "--arch" || std::string(argv[2]) == "--arm") &&
+                              (std::string(argv[3]) == "v40" || std::string(argv[3]) == "v33" || std::string(argv[3]) == "v32" || std::string(argv[3]) == "v31" ||
                                std::string(argv[3]) == "v21")),
-                "use --grad-check [--arch v21|v31|v32]");
+                "use --grad-check [--arch v21|v31|v32|v33|v40]");
         if (argc == 2 || std::string(argv[3]) == "v21") {
             std::cout << "EPCA v2.1" << std::endl;
             check_grad();
@@ -1600,6 +2168,12 @@ int main(int argc, char **argv) try {
             std::cout << "EPCA v3.2" << std::endl;
             check_grad(true, true);
         }
+        if (argc == 2 || std::string(argv[3]) == "v33") {
+            std::cout << "EPCA v3.3" << std::endl;
+            check_fact_grad();
+            check_grad(true, true, true);
+        }
+        if (argc == 2 || std::string(argv[3]) == "v40") check_v40_grad();
         check_sweep();
     } else
         run(Options(argc, argv));

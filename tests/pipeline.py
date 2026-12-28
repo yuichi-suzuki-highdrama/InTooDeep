@@ -4,6 +4,7 @@ Generates every weight locally in a temporary directory. Requires NumPy and
 PyTorch. The file format writer here is independent of the Rust extractor.
 """
 from contextlib import contextmanager
+import hashlib
 import gc
 import io
 import json
@@ -29,7 +30,7 @@ import vllm_epca_hook as hook  # noqa: E402
 from serve_epca import Chat  # noqa: E402
 
 EXT = ".exe" if os.name == "nt" else ""
-CLI = ROOT / "target" / "release" / ("engram-graft" + EXT)
+CLI = ROOT / "target" / "release" / ("in-too-deep" + EXT)
 TRAINER = ROOT / "cuda" / ("epca_train" + EXT)
 CUDA_TEST = ROOT / "cuda" / ("test_epca" + EXT)
 H, D, E = 48, 32, 24 * 32
@@ -496,7 +497,230 @@ def pipeline_v31(root, model, target, tables, bridge):
             check_report(biased_paths, net, causal, json.loads(report_file.read_text()))
     pipeline_v32(root, net, doc, fit[:-1] + (root / "v32.epca",), cache,
                  (root / "v32.epca", *paths[1:]))
+    pipeline_v33(root, net, docs, dump, fit, cache, paths[1:])
     print("PASS v3.1 three-plane capture, training, both banks, phase refresh, hooks and cache validation")
+
+
+def assemble_cases(root, net, docs, dump, cache):
+    source = root / "extra"
+    state = root / "extra.jsonl"
+    held = docs[-1]
+
+    def sample(ids):
+        x = net.embedding(torch.tensor(ids[:-1])).detach().tolist()
+        return dict(input_ids=ids, taps=[x, x, x], final_h=x, weights=[1.] * (len(ids)-1),
+                    split="train", prompt_len=4)
+
+    args = ["assemble-fit", "--locked-prefix", cache, "--target-tokens", 500,
+            "--max-shard-tokens", 32, "--seed", 714, "--think-open", 28, "--think-close", 29]
+    for j, key in enumerate(("source", "cot-source", "negative-source")):
+        prefix = source / str(j)
+        extra = sample([5+j, 6, 7, 8, 28, 10, 29, 11, 12, 13])
+        overlap = sample(held["input_ids"][:16] + [9])
+        state.write_text("".join(json.dumps(d) + "\n" for d in (docs[0], extra, extra, overlap, held)))
+        run(*dump, "--corpus", state, "--out-dir", prefix)
+        args.extend(("--" + key, prefix))
+    shards = root / "shards"
+    audit = run(*args, "--out-dir", shards)
+    assert json.loads((shards / "fit_audit.json").read_text()) == audit
+    assert audit["docs"] == 3 and audit["tokens"] == 30
+    assert audit["exact_overlap"] == audit["cal_val_span_overlap"] == 0
+    for scan in audit["sources"]:
+        assert scan["locked_exact"] == scan["duplicate"] == scan["held_out_span"] == 1
+    assert run(*args, "--out-dir", root / "replay") == audit
+    flags = []
+    for shard in audit["shards"]:
+        path = shards / shard["name"]
+        data = (path / "sequences.bin").read_bytes()
+        assert data == (root / "replay" / path.name / "sequences.bin").read_bytes()
+        weights = np.frombuffer(data, "<f4", count=9, offset=64+40)
+        assert np.all(weights == (0 if shard["bucket"] == "negative" else 1))
+        flags.extend((shard["option"], path))
+    print("PASS deterministic general, CoT and negative Fit shards, duplicate and held-out span exclusion")
+    return flags
+
+
+@torch.no_grad()
+def pipeline_v40(root, train, cache, prior, tables, forward, cuda, prompt):
+    folder = root / "epca_v40_prospective"
+    cue = folder / "cues.bin"
+    model = folder / "adapter.epca"
+    report = folder / "experiment.json"
+    work = root / "inventory"
+    common = ("--out-dir", work)
+    extract = ("extract-cues", "--prefix", cache, "--lut", tables[1],
+               "--max-cues", 64, "--min-doc-freq", 1, *common)
+    count = run(*extract)["cue_count"]
+    meta = (work / "cues_meta.bin").read_bytes()
+    assert 8 <= count <= 64 and meta[:8] == b"EPCAMET1"
+    # A later source's validation document must also lock primary Fit.
+    data = (cache / "sequences.bin").read_bytes()
+    n = struct.unpack_from("<I", data, 56)[0]
+    end = 64 + 4*(2*n - 1 + 4*(n-1)*H)
+    extra = root / "overlap"
+    (extra / "val").mkdir(parents=True)
+    (extra / "sequences.bin").write_bytes(data)
+    (extra / "val/sequences.bin").write_bytes(data[:end])
+    run(*extract, "--fit-prefix", extra)
+    assert meta != (work / "cues_meta.bin").read_bytes()
+    run(*extract)
+    assert meta == (work / "cues_meta.bin").read_bytes()
+    for rank in range(8):
+        run("project-shard", "--rank", rank, "--tables", tables[0], "--import-v33", prior, *common)
+        assert (work / f"cue_shard_r{rank}.bin").read_bytes()[:8] == b"EPCASHD1"
+    inventory = Path(run("merge-shards", *common)["file"])
+    raw = inventory.read_bytes()
+    assert raw[:8] == b"EPCACUE1" and len(raw) == 88+8212*count
+    projected = np.frombuffer(raw, "<f4", offset=88+20*count).reshape(2, count, 1024)
+    assert np.isfinite(projected).all() and np.any(projected[0] != projected[1])
+    stage = run(*train, "--stage0-ceilings", "--import-v33", prior, "--report", root / "stage0.json")
+    a = stage["val"]["A_b1_frozen"]
+    for key in ("veto_oracle", "amplitude_oracle", "pathway_oracle"):
+        assert stage["val"][key]["hits"] >= a["hits"]
+    args = (*train, "--arm", "v40", "--import-v33", prior, "--cue-inventory", inventory,
+            "--prospective-k", 8, "--tau-cue", -100., "--out", model, "--report", report)
+    result = run(*args)
+    val = json.loads(report.read_text())["val"]
+    assert list(val) == ["A_b1_frozen", "B_prime_oracle_cue_nodonor", "C_oracle_cue_real_donor",
+                         "D_noisy_cue_real_donor", "E_v40_learned_real_donor", "F_v40_learned_shuf_b0"]
+    assert val["A_b1_frozen"] == a and val["B_prime_oracle_cue_nodonor"]["nll"] == a["nll"]
+    for key, arm in val.items():
+        assert arm["tokens"] == a["tokens"] and math.isfinite(arm["nll"])
+        assert 0 <= arm["vs_base"]["doc_p"] <= 1
+        if key[0] != "A":
+            assert 0 <= arm["vs_A_b1_frozen"]["p"] <= 1
+    assert "vs_B_prime" in val["C_oracle_cue_real_donor"]
+    assert "vs_shuffled" in val["E_v40_learned_real_donor"]
+    grid = result["cal"]["grid"]
+    np.testing.assert_array_equal(np.float32([x["rho_0_cap"] for x in grid]),
+                                  np.float32([0, .0625, .125, .2, .25]))
+    for row in grid:
+        assert row["feasible"] == (row["E_delta_hits"] >= 0 and row["D_delta_hits"] >= 0
+                                   and row["D_delta_nll"] <= 0)
+    chosen = max((x for x in grid if x["feasible"]), key=lambda x: x["E_gain"])
+    assert np.float32(result["rho_0_cap"]) == np.float32(chosen["rho_0_cap"])
+    assert result["cue_count"] == count and result["retriever_rank"] == 128
+    raw = cue.read_bytes()
+    assert raw[:8] == b"EPCART40" and hashlib.sha256(raw).hexdigest() == result["cues_sha256"]
+    assert result["format"] == "epca-prospective-v40-f32-le-row-major"
+    frozen = forward(hook.EPCA(prior, *tables))
+    for rho in ("0", ".25"):
+        with patch.dict(os.environ, EPCA_PROSPECTIVE_RHO=rho, EPCA_PROSPECTIVE_K="8"):
+            reader = hook.EPCA(model, *tables)
+            expected = forward(reader)
+            actual = cuda(model)
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=2e-5)
+            assert torch.equal(expected[:prompt-1], frozen[:prompt-1])
+            if rho == "0":
+                assert reader.b0 is None and torch.equal(expected, frozen)
+            else:
+                assert reader.b0 is not None and not torch.equal(expected, frozen)
+    cue.write_bytes(raw[:-1] + bytes([raw[-1] ^ 1]))
+    with np.testing.assert_raises_regex(ValueError, "SHA-256"):
+        hook.EPCA(model, *tables)
+    assert "SHA-256" in run("calibrate", "--cache", cache, "--weights", model, reject=True)
+    cue.write_bytes(raw)
+    print("PASS v4.0 inventory, ceilings, six arms, CUDA/PyTorch parity and SHA-256")
+
+
+@torch.no_grad()
+def pipeline_v33(root, net, docs, dump, fit, cache, tables):
+    dump = tuple("v33" if arg == "v31" else arg for arg in dump)
+    flags = assemble_cases(root, net, docs, dump, cache)
+    out, prior = root / "v33.epca", root / "v32.epca"
+    train = fit[:-2]
+    selective = (*train, "--arm", "v33", "--gate-epochs", 1)
+    fit = (*selective, "--out", out)
+    doc = docs[-1]
+    ids, p = doc["input_ids"][:-1], doc["prompt_len"]
+    taps = [torch.tensor(a) for a in doc["taps"]]
+    x, head = torch.tensor(doc["final_h"]), net.lm_head.weight
+    base = F.linear(x, head)
+
+    def forward(reader, shuffle=False):
+        reader.reset(prompt_len=p, shuffle=shuffle)
+        reader.append(ids[:p], [a[:p] for a in taps])
+        reader.append(ids[p:], [a[p:] for a in taps] if reader.cap else None, decode=True)
+        return reader.correct(x, base, head)
+
+    def cuda(path, *mode):
+        raw = root / "selective.bin"
+        subprocess.run([CUDA_TEST, "--forward", path, *tables, cache / "val/sequences.bin",
+                        cache / "target_head.bin", raw, *mode], check=True)
+        return torch.from_numpy(np.fromfile(raw, "<f4")).view_as(base)
+
+    assert "threshold" in run(*fit, "--fact-gate-threshold", "NaN", reject=True)
+    assert "import-v32" in run(*fit, "--freeze-reader", reject=True)
+    assert "requires" in run(*train, "--out", out, "--arch", "v32", "--gate-supervision", "utility", reject=True)
+    run(*fit, "--gate-supervision", "metadata", "--joint", "--think-open", 28, "--think-close", 29, *flags)
+    for frozen in (False, True):
+        extra = (("--import-v32", prior, "--freeze-reader", "--d-v", 256) if frozen
+                 else ("--think-open", 28, "--think-close", 29, *flags))
+        result = run(*fit, "--gate-supervision", "utility", *extra)
+        reader = hook.EPCA(out, *tables)
+        assert result["format"] == reader.meta["format"] == "epca-selective-v33-f32-le-row-major"
+        assert result["tensors"] == 39 + frozen and result["freeze_reader"] == frozen
+        assert result["d_v"] == reader.meta["d_v"] == (256 if frozen else 512)
+        assert result["fact_gate_power"] == 1 and result["fact_gate_threshold"] == 0
+        if frozen:
+            old = prior.read_bytes()
+            assert out.read_bytes()[4096:len(old)] == old[4096:]
+        baseline = cuda(out, "--base")
+        for shuffle in (False, True):
+            actual = cuda(out, *(("--shuffle",) if shuffle else ()))
+            expected = forward(reader, shuffle)
+            torch.testing.assert_close(actual, expected, atol=1e-5, rtol=2e-5)
+            assert not torch.equal(actual, baseline)
+            assert torch.equal(actual[:, SPECIAL:], baseline[:, SPECIAL:])
+        data = bytearray(out.read_bytes())
+        struct.pack_into("<fI", data, 2048, 1., 2)
+        closed = root / "closed.epca"
+        closed.write_bytes(data)
+        muted = hook.EPCA(closed, *tables)
+        with patch.object(muted, "_mix", side_effect=AssertionError("demand did not skip reader")):
+            for shuffle in (False, True):
+                assert torch.equal(forward(muted, shuffle).view(torch.int32), base.view(torch.int32))
+                assert torch.equal(cuda(closed, *(("--shuffle",) if shuffle else ())).view(torch.int32),
+                                   baseline.view(torch.int32))
+        print(f"PASS v3.3 utility, frozen={frozen}, real/shuffled CUDA vs PyTorch and bitwise abstention")
+
+    pipeline_v40(root, train, cache, out, tables, forward, cuda, p)
+
+    # Expanding the residual MLP must not change the imported reader's function.
+    wide = root / "wide.epca"
+    run(*selective, "--out", wide, "--import-v32", prior, "--freeze-reader",
+        "--gate-supervision", "utility")
+    expanded = hook.EPCA(wide, *tables)
+    assert expanded.meta["d_v"] == 512
+    assert torch.equal(expanded.w["W_V1"][:256], reader.w["W_V1"])
+    assert torch.equal(expanded.w["W_V2"][:, :256], reader.w["W_V2"])
+    assert not expanded.w["W_V2"][:, 256:].any()
+    for name, tensor in hook.EPCA(prior, *tables).w.items():
+        if name not in ("W_V1", "W_V2"):
+            assert torch.equal(expanded.w[name], tensor), name
+
+    report, tuned = root / "v33.json", root / "tuned.epca"
+    args = ("calibrate", "--cache", cache, "--exe", TRAINER, "--report", report, "--out", tuned)
+    run(*args, "--weights", out)
+    grid = json.loads(report.read_text())
+    assert len(grid["grid"]) == 1872
+    calibrated = hook.EPCA(tuned, *tables)
+    for key in ("fact_gate_threshold", "fact_gate_power"):
+        assert np.float32(grid[key]) == calibrated.meta[key]
+    assert tuned.read_bytes()[4096:] == out.read_bytes()[4096:]
+    for shuffle in (False, True):
+        expected = forward(calibrated, shuffle)
+        actual = cuda(tuned, *(("--shuffle",) if shuffle else ()))
+        torch.testing.assert_close(expected, actual, atol=1e-5, rtol=2e-5)
+        if shuffle:
+            assert not ((base.argmax(-1) == torch.tensor(doc["input_ids"][1:])) &
+                        (actual.argmax(-1) != base.argmax(-1))).any()
+    struct.pack_into("<I", data, 2052, 3)
+    closed.write_bytes(data)
+    assert "selective" in run(*args, "--weights", closed, reject=True)
+    with np.testing.assert_raises(ValueError):
+        hook.EPCA(closed, *tables)
+    print("PASS v3.3 calibration, shuffle retention and malformed manifest rejection")
 
 
 @torch.no_grad()
@@ -632,6 +856,58 @@ def pipeline_v32(root, net, doc, fit, cache, paths):
     print("PASS server scale override, committed-prefix replay and fresh-prefill parity")
 
 
+def host_inventory(root):
+    """Run with --host-check. No fitted model, CUDA libraries or GPU required."""
+    target, donor, _ = files(root)
+    tables, bridge, cache = root / "tables", root / "bridge", root / "cache"
+    run("extract", "--donor-safetensors", donor, "--out-dir", tables)
+    run("bridge", "--donor-model", donor, "--target-model", target, "--out-dir", bridge)
+    lut = bridge / "target_to_donor_lut.bin"
+    source = root / "split.jsonl"
+
+    def record(ids, split):
+        x = [[0.] * H] * (len(ids)-1)
+        return dict(input_ids=ids, taps=[x]*3, final_h=x, weights=[1.] * len(x), split=split)
+
+    fit = [record([3, 4, 5, 6, i], "train") for i in (7, 8)]
+    locked = [record([9, 10, 11, 12], "cal"), record([13, 14, 15, 16] * 4, "val")]
+    contaminated = [record(locked[0]["input_ids"], "train"),
+                    record(locked[1]["input_ids"] + [17], "train")]
+    dump = ("dump", "--states", "--arm", "v40", "--tap-layers", "0,1,2", "--target-model", target,
+            "--bridge", bridge, "--donor-engram", tables, "--special-base", SPECIAL,
+            "--corpus", source, "--out-dir", cache)
+    out = root / "cues"
+    meta = out / "cues_meta.bin"
+    extract = ("extract-cues", "--cache", cache, "--lut", lut, "--out-dir", out, "--min-doc-freq", 1)
+    for additions in ([], contaminated):
+        source.write_text("".join(json.dumps(x)+"\n" for x in fit+additions+locked))
+        assert run(*dump)["cal"] == 1
+        n = run(*extract)["cue_count"]
+        if not additions:
+            clean = meta.read_bytes()
+        assert meta.read_bytes() == clean
+    rows = np.frombuffer(clean, "<u4", offset=88).reshape(n, 5)
+    assert set(rows[:, 4]) == {1, 2}
+    scores = rows[:, 4] * (rows[:, :4].max(1) + (rows[:, :4] != 2).sum(1)*16384)
+    assert (scores[:-1] >= scores[1:]).all()
+    rank_file = root / "rank.bin"
+    weights = RNG.normal(0, .01, (2, 768, 96)).astype("<f4")
+    weights.tofile(rank_file)
+    merge = ("merge-shards", "--out-dir", out)
+    assert run(*merge, reject=True)
+    for rank in range(8):
+        run("project-shard", "--rank", rank, "--tables", tables, "--rank-file", rank_file, "--out-dir", out)
+    data = Path(run(*merge)["file"]).read_bytes()
+    packed = np.frombuffer(data, "<f4", offset=88+20*n).reshape(2, n, 1024)
+    assert np.isfinite(packed).all() and np.any(packed[0] != packed[1])
+    shard = out / "cue_shard_r4.bin"
+    bad = bytearray(shard.read_bytes())
+    bad[88] ^= 1
+    shard.write_bytes(bad)
+    assert "mismatched" in run(*merge, reject=True)
+    print("PASS host Fit/Cal/Val isolation, specificity, DF, raw rank files and merge validation")
+
+
 def pipeline(root, *, single=False):
     target, donor, head = files(root, single=single)
     model = ToyModel(head).eval()
@@ -715,6 +991,10 @@ def pipeline(root, *, single=False):
 if __name__ == "__main__":
     torch.manual_seed(10)
     torch.set_num_threads(1)
+    if sys.argv[1:] == ["--host-check"]:
+        with scratch() as temp:
+            host_inventory(temp)
+        sys.exit(0)
     check_cuda_regressions()
     with scratch() as temp:
         pipeline(temp)

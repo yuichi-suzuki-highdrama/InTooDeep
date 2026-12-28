@@ -12,7 +12,19 @@ include = [
     "/bench/*.jsonl", "/data/*.jsonl", "/build.rs", "/README*.md", "/LICENSE",
 ]
 
+default-run = "engram-graft"
+
+[[bin]]
+name = "in-too-deep"
+path = "src/main.rs"
+test = false
+
+[[bin]]
+name = "engram-graft"
+path = "src/main.rs"
+
 [dependencies]
+sha2 = "0.10"
 anyhow = "1"
 clap = "4"
 serde = { version = "1", features = ["derive"] }

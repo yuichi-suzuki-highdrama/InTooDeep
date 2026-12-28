@@ -20,14 +20,9 @@
 #include <vector>
 
 namespace epca {
-constexpr int A = 8, B = 64, J = A * B, K = 256, Buckets = 8, Nonlocal = 4;
 constexpr float Eps = 1e-5f, Daily = 1.f, Boost = 3.333333f, Folded = .15f;
 static_assert(sizeof(size_t) == 8 && std::endian::native == std::endian::little);
 
-inline void require(bool ok, const std::string &why) {
-    if (!ok)
-        throw std::runtime_error(why);
-}
 inline void cuda_check(cudaError_t e, const char *what) {
     if (e != cudaSuccess)
         throw std::runtime_error(std::string(what) + ": " + cudaGetErrorString(e));
@@ -185,6 +180,62 @@ __host__ __device__ inline int bucket(int distance) {
     return std::min(Buckets - 1, int(std::bit_width(unsigned(distance))));
 #endif
 }
+
+struct FactParams {
+    const float *bd, *W, *bh, *wd, *wc, *bc;
+};
+struct DemandInput {
+    float margin, first, second;
+};
+__host__ __device__ inline float fact_power(float p, float threshold, int power) {
+    return p < threshold ? 0.f : power == 0 ? 1.f : power == 1 ? p : p * p;
+}
+// Fixed reduction order, independent of prefill or verification width.
+static __global__ void demand_hidden(const float *x, const float *W, float *pre, int H,
+                                     float *normalized = nullptr) {
+    int r = blockIdx.x, l = threadIdx.x;
+    x += size_t(r) * H;
+    float ss = 0;
+    for (int i = l; i < H; i += 256)
+        ss = fmaf(x[i], x[i], ss);
+    float inv = rsqrtf(sum256(ss) / H + Eps);
+    if (normalized)
+        for (int i = l; i < H; i += 256)
+            normalized[size_t(r) * H + i] = x[i] * inv;
+    for (int a = l / 32; a < 16; a += 8) {
+        float dot = 0;
+        for (int i = 4 * (l % 32); i < H; i += 128)
+            for (int j = i; j < min(i + 4, H); ++j)
+                dot = fmaf(W[a * H + j], x[j] * inv, dot);
+        dot = warp_sum(dot);
+        if (!(l % 32))
+            pre[16 * r + a] = dot;
+    }
+}
+__device__ inline float demand_logit(FactParams p, const float *pre, DemandInput x) {
+    float z = *p.bd;
+    for (int i = 0; i < 16; ++i) {
+        float u = pre[i] + p.bh[i];
+        z = fmaf(p.wd[i], u * sigmoid(u), z);
+    }
+    return fmaf(p.wd[18], x.second, fmaf(p.wd[17], x.first, fmaf(p.wd[16], x.margin, z)));
+}
+__device__ inline float coherence_logit(FactParams p, const float *x) {
+    float z = *p.bc;
+    for (int i = 0; i < 12; ++i)
+        z = fmaf(p.wc[i], x[i], z);
+    return z;
+}
+__device__ inline float cosine(float dot, float a, float b) {
+    return a > 0 && b > 0 ? dot * rsqrtf(a * b) : 0.f;
+}
+
+struct Demand {
+    FactParams params{};
+    const float *pre = nullptr;
+    float *probability = nullptr;
+    float threshold = 0;
+};
 
 namespace rt {
 // src is the untouched layer input [tokens,4,H]. Accumulate in FP32 even
@@ -352,8 +403,8 @@ static __global__ void top2(const float *logits, int vocab, Top2 *picks) {
         picks[size_t(t) * gridDim.y + s] = pair;
 }
 
-static __global__ void reduce_gate(const Top2 *picks, int n, int shards, int special, Profile profile,
-                                   float *gate, int *active, const Recall *plan = nullptr) {
+static __global__ void margin_count(const Top2 *picks, int n, int shards, int special, Profile profile,
+                                   float *gate, int *active, const Recall *plan = nullptr, Demand demand = {}) {
     EACH(t, n) {
         Pick none{-CUDART_INF_F, INT_MAX};
         Top2 p{none, none};
@@ -369,12 +420,20 @@ static __global__ void reduce_gate(const Top2 *picks, int n, int shards, int spe
                 cfg.tau_margin = plan[t].tau;
         }
         gate[t] = margin_gate(p.first.value - p.second.value, p.first.id, special, cfg);
+        if (demand.pre) {
+            DemandInput in{p.first.value - p.second.value, p.first.value, p.second.value};
+            float d = sigmoid(demand_logit(demand.params, demand.pre + 16 * t, in));
+            demand.probability[t] = d;
+            if (d < demand.threshold)
+                gate[t] = 0;
+        }
         if (gate[t])
             atomicAdd(active, 1);
     }
 }
 
-inline int open(const M &z, int shards, int special, Profile cfg, M gate, const Recall *plan = nullptr) {
+inline int open(const M &z, int shards, int special, Profile cfg, M gate, const Recall *plan = nullptr,
+                Demand demand = {}) {
     cfg.validate();
     require(valid_shards(shards) && z.c > 1 && special > 0 && special <= z.c && gate.size() == z.r,
             "invalid gate shape");
@@ -382,7 +441,7 @@ inline int open(const M &z, int shards, int special, Profile cfg, M gate, const 
     Device<int> active(1);
     CU(cudaMemsetAsync(active.p, 0, sizeof(int)));
     top2<<<dim3(z.r, shards), 256>>>(z.p, z.c, picks.p);
-    reduce_gate<<<blocks(z.r), 256>>>(picks.p, z.r, shards, special, cfg, gate.p, active.p, plan);
+    margin_count<<<blocks(z.r), 256>>>(picks.p, z.r, shards, special, cfg, gate.p, active.p, plan, demand);
     return active.cpu()[0];
 }
 
@@ -398,6 +457,17 @@ struct Weights {
     M f[2], wk[2], uk, bk, wq, gq, gk, bias, sink, sb, v1, v2, wg, bg, out;
     bool multi = false, reasoning = false;
     bool ecphoric = false, order_gate = false;
+    bool selective = false;
+    float threshold = 0;
+    int power = 1;
+    bool prospective = false;
+    unsigned prospective_k = 0;
+    float rho_0_cap = 0, tau_cue = 0;
+    std::array<Byte, 32> cues_sha256{};
+    std::vector<Gram> grams;
+    M embeddings, ret, q0, gq0, wg0, bg0, sink0, sb0, rho0, brho0, down0, up0, gk0, bk0;
+    M bd, demand, bh, wd, wc, bc;
+    FactParams fact() const { return {bd.p, demand.p, bh.p, wd.p, wc.p, bc.p}; }
     M gkl, vl, gvl, bl, lambda, order;
     M uk1, uk2, qr, gqr, gr, bgr, br, sr, sbr, rho, brho;
     std::vector<std::pair<const char *, M *>> tensors() {
@@ -433,6 +503,13 @@ struct Weights {
                                        {"b_L", &bl}, {"lambda_L_logit", &lambda}});
         if (order_gate)
             items.emplace_back("order_gate_L", &order);
+        if (selective)
+            items.insert(items.end(), {{"b_demand", &bd}, {"W_demand", &demand}, {"b_demand_hidden", &bh},
+                                       {"w_demand", &wd}, {"w_coherence", &wc}, {"b_coherence", &bc}});
+        if (prospective)
+            items.insert(items.end(), {{"W_ret",&ret},{"W_Q_0",&q0},{"gamma_Q_0",&gq0},{"W_g_0",&wg0},
+                {"b_g_0",&bg0},{"sink_key_0",&sink0},{"sink_bias_0",&sb0},{"W_rho_0",&rho0},
+                {"b_rho_0",&brho0},{"U_K_0_down",&down0},{"U_K_0_up",&up0},{"gamma_K_0",&gk0},{"b_K_0",&bk0}});
         return items;
     }
 };
@@ -481,10 +558,11 @@ struct Attention {
 // to the learnable sink. The sink contributes denominator but no value.
 static __global__ void attend(View bank, Attention f, int limit, int start, const int *parents,
                               int prompt = 0, const Recall *recall = nullptr, const float *rho = nullptr,
-                              const float *brho = nullptr) {
+                              const float *brho = nullptr, float cap0 = 0, int first0 = 0) {
     int r = blockIdx.x, a = threadIdx.x / 32, l = threadIdx.x % 32;
     int j = a * B + l;
     size_t i = size_t(r) * J + j, idx = size_t(r) * A + a;
+    if (cap0 && (r < first0 || !f.gate[r])) return;
     if (recall && (!f.gate[r] || !recall[r].count || !recall[r].cap))
         return;
     if (!f.gate[r]) {
@@ -495,17 +573,18 @@ static __global__ void attend(View bank, Attention f, int limit, int start, cons
     float peak = warp_sum(u * f.sink[j] + v * f.sink[j + 32]) * .125f + f.sb[a];
     float den = 1.f, x = 0.f, y = 0.f;
     int row = start + r, dist = 0;
-    if (recall)
+    if (cap0) row = limit - 1;
+    else if (recall)
         row = recall[r].rows[0];
     else if (!parents && row >= limit) {
         dist = row - limit + 1;
         row = limit - 1;
     }
     while (row >= 0) {
-        if (recall || (row < limit && (a >= Nonlocal || dist >= 2) && bank.keep[row])) {
+        if (cap0 || recall || (row < limit && (a >= Nonlocal || dist >= 2) && bank.keep[row])) {
             size_t k = size_t(row) * J + j;
             float z = warp_sum(u * bank.keys[k] + v * bank.keys[k + 32]) * .125f +
-                      f.bias[a * Buckets + bucket(prompt ? max(0, prompt - 1 - row) : dist)];
+                      (cap0 ? 0.f : f.bias[a * Buckets + bucket(prompt ? max(0, prompt - 1 - row) : dist)]);
             float next = fmaxf(peak, z), old = expf(peak - next), p = expf(z - next);
             den = den * old + p;
             x = x * old + p * bank.values[k];
@@ -528,8 +607,8 @@ static __global__ void attend(View bank, Attention f, int limit, int start, cons
         ++dist;
     }
     float scale = sigmoid(f.head[idx] + f.bg[a]) / den;
-    if (recall) {
-        scale *= recall[r].cap * sigmoid(rho[idx] + brho[a]);
+    if (cap0 || recall) {
+        scale *= (cap0 ? cap0 : recall[r].cap) * sigmoid(rho[idx] + brho[a]);
         f.mix[i] += scale * x;
         f.mix[i + 32] += scale * y;
         return;
@@ -542,20 +621,66 @@ struct Projection {
     M values, keys;
 };
 
+struct Coherence {
+    const float *prompt = nullptr;
+    const Recall *plan = nullptr;
+    float *features = nullptr;
+    FactParams params{};
+    const float *demand = nullptr;
+    float threshold = 0;
+    int power = 1;
+    float *probability = nullptr;
+};
+
 // One warp per head. The local donor never receives semantic taps, the
 // episodic MLP or attention over earlier rows. Training shares this forward.
 static __global__ void complete(float *out, const float *mix, const float *q, const float *k,
                                 const float *v, const Byte *live, const float *bias,
-                                const float *lambda, float scale, const float *active = nullptr,
-                                float *gates = nullptr) {
+                                const float *lambda, float scale, float *active = nullptr,
+                                float *gates = nullptr, Coherence fact = {}) {
     int t = blockIdx.x, a = threadIdx.x / 32, lane = threadIdx.x % 32;
     size_t h = size_t(t) * A + a, i = h * B + lane;
     float g = 0;
-    if (live[t] && (!active || active[t]))
+    if (active && !active[t])
+        return;
+    if (scale && live[t])
         g = sigmoid(warp_sum(q[i] * k[i] + q[i + 32] * k[i + 32]) * .125f + bias[a]);
     if (gates && !lane)
         gates[h] = g;
     float gain = scale * sigmoid(*lambda) * g;
+    if (fact.prompt) {
+        bool kept = scale && live[t], reasoning = fact.plan && fact.plan[t].count && fact.plan[t].cap;
+        float x = mix[i], y = mix[i + 32], p0 = fact.prompt[i], p1 = fact.prompt[i + 32];
+        float t0 = x - p0, t1 = y - p1;
+        float l0 = kept ? g * v[i] : 0.f, l1 = kept ? g * v[i + 32] : 0.f;
+        float avg = sum256(lane ? 0.f : g) / A;
+        float energy = sum256(x * x + y * y) / J;
+        float relevance = avg + (1 - avg) * (energy / (energy + .04f));
+        float pp = sum256(p0 * p0 + p1 * p1), tt = sum256(t0 * t0 + t1 * t1), ll = sum256(l0 * l0 + l1 * l1);
+        float pt = sum256(p0 * t0 + p1 * t1), pl = sum256(p0 * l0 + p1 * l1), tl = sum256(t0 * l0 + t1 * l1);
+        float sq = sum256(lane ? 0.f : g * g) / A;
+        if (!threadIdx.x) {
+            float features[] = {float(kept), kept ? live[t] / 4.f : 0.f, float(reasoning),
+                                log1pf(pp / J), log1pf(tt / J), log1pf(ll / J),
+                                cosine(pt, pp, tt), cosine(pl, pp, ll), cosine(tl, tt, ll),
+                                avg, sq, relevance};
+            if (fact.features)
+                for (int j = 0; j < 12; ++j)
+                    fact.features[t * 12 + j] = features[j];
+            if (active) {
+                float prob = fact.demand[t] * sigmoid(coherence_logit(fact.params, features));
+                if (fact.probability)
+                    fact.probability[t] = prob;
+                else
+                    active[t] *= fact_power(prob, fact.threshold, fact.power);
+                active[t] *= relevance;
+            }
+        }
+        float factor = active ? 1.f : relevance;
+        out[i] = factor * (x + (kept ? gain * v[i] : 0.f));
+        out[i + 32] = factor * (y + (kept ? gain * v[i + 32] : 0.f));
+        return;
+    }
     out[i] = mix[i] + gain * v[i];
     out[i + 32] = mix[i + 32] + gain * v[i + 32];
 }
@@ -567,7 +692,7 @@ struct Snapshot {
     std::weak_ptr<Byte> origin;
     int cache_class = 0;
     std::vector<int> ids;
-    std::vector<float> keys, values;
+    std::vector<float> keys, values, taps;
     std::vector<Byte> keep;
 };
 
@@ -636,6 +761,39 @@ struct Conditional {
 
 // A Runtime is request-local. Snapshot keys must incorporate the immutable
 // model, LUT, weights and table identity supplied by the caller.
+// Last 64 raw tap rows at the boundary, followed by the final hidden state.
+static __global__ void summary(const float *history, int rows, int end, int h, const float *last, float *psi) {
+    EACH(i, 4 * h) {
+        if (i >= 3 * h) psi[i] = last[i - 3 * h];
+        else {
+            float sum = 0;
+            for (int j = max(0,end-64); j < end; ++j)
+                sum += history[(i/h * rows + j)*h + i%h];
+            psi[i] = sum / min(64,end);
+        }
+    }
+}
+static __global__ void score_cues(const float *projection, const float *embedding, int n, float *scores) {
+    int row = blockIdx.x * 8 + threadIdx.x / 32, lane = threadIdx.x % 32;
+    if (row >= n) return;
+    float dot = 0;
+    for (int j = lane * 4; j < lane * 4 + 4; ++j)
+        dot = fmaf(embedding[row * RetRank + j], projection[j], dot);
+    dot = warp_sum(dot);
+    if (!lane) scores[row] = dot;
+}
+inline std::vector<int> cue_top(const Weights &w, const std::vector<float> &scores, const std::set<Gram> &seen) {
+    std::vector<int> ids;
+    for (int i = 0; i < int(scores.size()); ++i)
+        if (scores[i] >= w.tau_cue && !seen.contains(w.grams[i])) ids.push_back(i);
+    size_t n = std::min<size_t>(ids.size(), w.prospective_k);
+    std::partial_sort(ids.begin(), ids.begin()+n, ids.end(), [&](int a, int b) {
+        return scores[a] == scores[b] ? a < b : scores[a] > scores[b];
+    });
+    ids.resize(n);
+    return ids;
+}
+
 struct Runtime {
     Weights w;
     Profile profile;
@@ -649,6 +807,8 @@ struct Runtime {
     // reasoning scratch or accepted continuation rows for the next turn.
     int bank_materialized_tokens = 0;
     bool local_enabled() const { return profile.alpha && w.ecphoric && profile.local_scale; }
+    mutable Projection zero;
+    mutable int boundary = 0;
     Projection local;
     Device<Byte> local_live;
     int prompt_end = 0;
@@ -695,7 +855,8 @@ struct Runtime {
         local = {};
         local_live = {};
         decoding = capture = false;
-        prompt_end = 0;
+        prompt_end = boundary = 0;
+        zero = {};
         set_plan({});
     }
     void enter_decode() {
@@ -790,7 +951,8 @@ struct Runtime {
         pending = n;
     }
 
-    M read_mix(const M &hidden, const M &gate, const int *parents = nullptr, M mix = {}) const {
+    M read_mix(const M &hidden, const M &gate, const int *parents = nullptr, M mix = {},
+               M demand = {}, M probability = {}) const {
         int n = hidden.r;
         require(n == pending && gate.size() == n, "invalid query shape");
         if (!profile.alpha)
@@ -805,6 +967,11 @@ struct Runtime {
             limit = std::min(limit, prompt_end);
         attend<<<n, 256>>>({keys.p, values.p, keep.p}, f, limit, committed, parents,
                            w.multi ? prompt_end : 0);
+        M prompt = mix;
+        if (w.selective && has_recall) {
+            prompt = M(n, J);
+            CU(cudaMemcpyAsync(prompt.p, mix.p, mix.size() * 4, cudaMemcpyDeviceToDevice));
+        }
         if (has_recall) {
             M qr = mm(hidden, w.qr, false, true), gr = mm(hidden, w.gr, false, true);
             M rho = mm(hidden, w.rho, false, true);
@@ -813,9 +980,22 @@ struct Runtime {
             attend<<<n, 256>>>({keys.p, values.p, keep.p}, r, limit, committed, nullptr, 0, plan.p, rho.p,
                                w.brho.p);
         }
-        if (local_enabled())
+        if (w.selective)
+            require(demand.size() == n, "selective reader requires base logits");
+        if (local_enabled() || w.selective)
             complete<<<n, 256>>>(mix.p, mix.p, q.p, local.keys.p, local.values.p, local_live.p, w.bl.p,
-                                  w.lambda.p, profile.local_scale, gate.p);
+                                  w.lambda.p, profile.local_scale, gate.p, nullptr,
+                                  {w.selective ? prompt.p : nullptr, plan.p, nullptr, w.fact(),
+                                   demand.p, w.threshold, w.power, probability.p});
+        // Freeze coherence before adding the independent B0 correction.
+        if (zero.keys.p && w.rho_0_cap) {
+            M q0 = mm(hidden,w.q0,false,true), h0 = mm(hidden,w.wg0,false,true);
+            M trust = mm(hidden,w.rho0,false,true);
+            norm<<<n*A,B>>>(q0.p,w.gq0.p);
+            Attention z{q0.p,gate.p,h0.p,nullptr,w.sink0.p,w.sb0.p,w.bg0.p,mix.p};
+            attend<<<n,256>>>({zero.keys.p,zero.values.p,nullptr},z,zero.keys.r,0,nullptr,0,nullptr,
+                               trust.p,w.brho0.p,w.rho_0_cap,boundary-1-committed);
+        }
         return mix;
     }
     M query(const M &hidden, const M &gate, const int *parents = nullptr) const {
@@ -825,10 +1005,11 @@ struct Runtime {
     }
     // Calibration reuses these two steps, projecting a bounded row window
     // at a time. v3.1 scales the mix before applying the folded head.
-    M projection_input(const M &hidden, const M &gate, const int *parents = nullptr) const {
+    M projection_input(const M &hidden, const M &gate, const int *parents = nullptr,
+                       M demand = {}, M probability = {}) const {
         if (!w.multi)
             return query(hidden, gate, parents);
-        M mix = read_mix(hidden, gate, parents);
+        M mix = read_mix(hidden, gate, parents, {}, demand, probability);
         scale_delta<<<blocks(mix.size()), 256>>>(mix.p, gate.p, mix.size(), J);
         return mix;
     }
@@ -844,6 +1025,14 @@ struct Runtime {
                 "invalid logits shape");
         if (!profile.alpha)
             return 0;
+        M pre, demand;
+        Demand first;
+        if (w.selective) {
+            pre = M(z.r, 16);
+            demand = M(z.r, 1);
+            demand_hidden<<<z.r, 256>>>(hidden.p, w.demand.p, pre.p, hidden.c);
+            first = {w.fact(), pre.p, demand.p, w.threshold};
+        }
         prepare(lm_head);
 #if CUDART_VERSION >= 12040
         if (w.multi && z.r == 1) {
@@ -857,8 +1046,10 @@ struct Runtime {
                 Device<int> active(1);
                 CU(cudaMemsetAsync(active.p, 0, sizeof(int)));
                 top2<<<dim3(1, shards), 256>>>(z.p, z.c, picks.p);
-                reduce_gate<<<1, 1>>>(picks.p, 1, shards, special, profile, g.gate.p, active.p, plan.p);
-                read_mix(hidden, g.gate, parents, g.mix);
+                margin_count<<<1, 1>>>(picks.p, 1, shards, special, profile, g.gate.p, active.p, plan.p, first);
+                if (w.selective && !active.cpu()[0])
+                    return 0;
+                read_mix(hidden, g.gate, parents, g.mix, demand);
                 scale_delta<<<2, 256>>>(g.mix.p, g.gate.p, J, J);
                 CU(cudaGraphLaunch(g.exec, 0));
                 add_logits<<<blocks(z.c), 256>>>(z.p, g.dz.p, g.gate.p, z.c, z.c, special);
@@ -867,9 +1058,9 @@ struct Runtime {
         }
 #endif
         M gate(z.r, 1);
-        int count = open(z, shards, special, profile, gate, plan.p);
+        int count = open(z, shards, special, profile, gate, plan.p, first);
         if (count) {
-            M dz = project_logits(projection_input(hidden, gate, parents), lm_head, 0, z.r);
+            M dz = project_logits(projection_input(hidden, gate, parents, demand), lm_head, 0, z.r);
             add_logits<<<blocks(z.size()), 256>>>(z.p, dz.p, gate.p, z.size(), z.c, special);
         }
         return count;
